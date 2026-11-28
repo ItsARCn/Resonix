@@ -23,6 +23,7 @@ pub struct DownloadProgress {
 pub struct DownloadManager {
     dir: PathBuf,
     managed_ytdlp: PathBuf,
+    managed_ffmpeg: PathBuf,
     sem: Arc<Semaphore>,
     active: Arc<Mutex<HashSet<String>>>,
 }
@@ -34,6 +35,7 @@ impl DownloadManager {
         Self {
             dir,
             managed_ytdlp: super::ytdlp::managed_bin_path(state_dir),
+            managed_ffmpeg: super::ytdlp::managed_ffmpeg_path(state_dir),
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             active: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -108,8 +110,17 @@ impl DownloadManager {
         });
 
         let permit = self.sem.clone().acquire_owned().await;
+        super::tools::wait_if_installing().await;
         let bin = super::ytdlp::resolve_bin(Some(&self.managed_ytdlp));
-        let result = run_ytdlp(&bin, &self.dir, &track_id, &mut on_progress).await;
+        let ffmpeg_loc = super::ytdlp::ffmpeg_location_arg(Some(&self.managed_ffmpeg));
+        let result = run_ytdlp(
+            &bin,
+            ffmpeg_loc.as_deref(),
+            &self.dir,
+            &track_id,
+            &mut on_progress,
+        )
+        .await;
         drop(permit);
 
         self.finish(&track_id);
@@ -166,6 +177,7 @@ impl DownloadManager {
 
 async fn run_ytdlp(
     bin: &str,
+    ffmpeg_location: Option<&Path>,
     dir: &Path,
     track_id: &str,
     on_progress: &mut impl FnMut(DownloadProgress),
@@ -174,22 +186,25 @@ async fn run_ytdlp(
     let out_template = dir.join(format!("{track_id}.%(ext)s"));
     let expected_path = dir.join(format!("{track_id}.mp3"));
 
-    let mut child = Command::new(bin)
-        .no_window()
-        .args([
-            url.as_str(),
-            "--extract-audio",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "2",
-            "-o",
-            out_template.to_str().unwrap_or_default(),
-            "--no-playlist",
-            "--newline",
-            "--concurrent-fragments",
-            "4",
-        ])
+    let mut cmd = Command::new(bin);
+    cmd.no_window().args([
+        url.as_str(),
+        "--extract-audio",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "2",
+        "-o",
+        out_template.to_str().unwrap_or_default(),
+        "--no-playlist",
+        "--newline",
+        "--concurrent-fragments",
+        "4",
+    ]);
+    if let Some(loc) = ffmpeg_location {
+        cmd.arg("--ffmpeg-location").arg(loc);
+    }
+    let mut child = cmd
         .args(super::cookies::current_args())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

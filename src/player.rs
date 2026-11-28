@@ -1433,12 +1433,15 @@ async fn prepare_audio_track(
     }
 
     // 3. Download to temporary staging dir and move atomically into cache_dir.
+    crate::youtube::tools::wait_if_installing().await;
     tokio::fs::create_dir_all(cache_dir).await?;
     let tmp_dir = cache_dir.join(format!(".tmp-{track_gen}"));
     tokio::fs::create_dir_all(&tmp_dir).await?;
 
     let managed = ytdlp::managed_bin_path(state_dir);
+    let managed_ffmpeg = ytdlp::managed_ffmpeg_path(state_dir);
     let bin = ytdlp::resolve_bin(Some(&managed));
+    let ffmpeg_loc = ytdlp::ffmpeg_location_arg(Some(&managed_ffmpeg));
     let out_tmpl = tmp_dir
         .join(format!("{video_id}.%(ext)s"))
         .to_string_lossy()
@@ -1458,6 +1461,9 @@ async fn prepare_audio_track(
         "-o",
         &out_tmpl,
     ]);
+    if let Some(loc) = &ffmpeg_loc {
+        cmd.arg("--ffmpeg-location").arg(loc);
+    }
     cmd.args(cookies::current_args());
     cmd.arg(&url);
 

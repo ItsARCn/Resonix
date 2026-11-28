@@ -15,6 +15,7 @@ async fn run_ytdlp_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, AppError> {
+    super::tools::wait_if_installing().await;
     tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| AppError::Extraction("yt-dlp timed out".into()))?

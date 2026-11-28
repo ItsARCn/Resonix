@@ -1129,6 +1129,28 @@ pub struct Toast {
     pub created: Instant,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolsSnapshot {
+    pub ytdlp_source: String,
+    pub ytdlp_version: Option<String>,
+    pub ffmpeg_source: String,
+    pub ffmpeg_version: Option<String>,
+    pub managed_capable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ToolSetupState {
+    #[default]
+    Idle,
+    Active {
+        tool: String,
+        stage: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    Failed(String),
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub struct DownloadedTrack {
@@ -1407,6 +1429,10 @@ pub enum Action {
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,
+    /// Check, install, or update Resonix's managed playback tools (`yt-dlp` / `ffmpeg`).
+    SyncTools {
+        manual: bool,
+    },
     ShowUpdate,
     DownloadUpdate,
     InstallUpdate,

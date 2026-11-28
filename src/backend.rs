@@ -627,6 +627,9 @@ pub enum Command {
         manual: bool,
         source: crate::updates::Source,
     },
+    SyncTools {
+        manual: bool,
+    },
     DownloadUpdate {
         release: crate::updates::Release,
         source: crate::updates::Source,
@@ -782,6 +785,13 @@ pub enum Event {
     UpdateChecked {
         manual: bool,
         result: Result<Option<crate::updates::Release>, String>,
+    },
+    ToolsStatus(crate::model::ToolsSnapshot),
+    ToolsProgress(crate::model::ToolSetupState),
+    ToolsFinished {
+        manual: bool,
+        updated: bool,
+        result: Result<crate::model::ToolsSnapshot, String>,
     },
     Lyrics {
         uri: String,
@@ -1758,6 +1768,14 @@ impl Worker {
 
     async fn start_local_backend(&mut self) {
         self.emit(Event::Auth(AuthStatus::Connecting));
+        let state_dir = self.dirs.state.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let snapshot = crate::youtube::tools::probe_status(&state_dir).await;
+            let _ = events.send(Event::ToolsStatus(snapshot));
+            waker.wake();
+        });
         match Engine::start_youtube(
             &self.engine_config,
             Arc::clone(&self.db),
@@ -2051,6 +2069,40 @@ impl Worker {
                     self.emit(Event::UpdateChecked {
                         manual,
                         result: Ok(None),
+                    });
+                }
+                Command::SyncTools { manual } => {
+                    let state_dir = self.dirs.state.clone();
+                    let proxy = self.engine_config.proxy.clone();
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::spawn(async move {
+                        let events_prog = events.clone();
+                        let waker_prog = waker.clone();
+                        let res = crate::youtube::tools::sync_tools(
+                            &state_dir,
+                            &proxy,
+                            manual,
+                            move |progress| {
+                                let _ = events_prog.send(Event::ToolsProgress(progress));
+                                waker_prog.wake();
+                            },
+                        )
+                        .await;
+                        let event = match res {
+                            Ok((status, updated)) => Event::ToolsFinished {
+                                manual,
+                                updated,
+                                result: Ok(status),
+                            },
+                            Err(err) => Event::ToolsFinished {
+                                manual,
+                                updated: false,
+                                result: Err(err),
+                            },
+                        };
+                        let _ = events.send(event);
+                        waker.wake();
                     });
                 }
                 Command::DownloadUpdate { .. } => {

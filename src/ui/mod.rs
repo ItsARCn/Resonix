@@ -539,8 +539,59 @@ pub fn blend(base: Color32, tint: Color32, amount: f32) -> Color32 {
     color
 }
 
+fn tool_setup_label(
+    locale: crate::i18n::Locale,
+    state: &crate::model::ToolSetupState,
+) -> Option<(String, Option<f32>)> {
+    let crate::model::ToolSetupState::Active {
+        tool,
+        stage,
+        received,
+        total,
+    } = state
+    else {
+        return None;
+    };
+    let (msg, frac) = match stage.as_str() {
+        "downloading" => match total {
+            Some(total) if *total > 0 => {
+                let f = (*received as f32 / *total as f32).clamp(0.0, 1.0);
+                let pct = (f * 100.0).round() as u32;
+                (
+                    crate::i18n::gettext(locale, "Setting up playback · {tool} ({pct}%)")
+                        .replace("{tool}", tool)
+                        .replace("{pct}", &pct.to_string()),
+                    Some(f),
+                )
+            }
+            _ => (
+                crate::i18n::gettext(locale, "Setting up playback · {tool} ({size})")
+                    .replace("{tool}", tool)
+                    .replace("{size}", &crate::storage::format_bytes(*received)),
+                None,
+            ),
+        },
+        "extracting" => (
+            crate::i18n::gettext(locale, "Setting up playback · Extracting {tool}…")
+                .replace("{tool}", tool),
+            None,
+        ),
+        "verifying" => (
+            crate::i18n::gettext(locale, "Setting up playback · Verifying {tool}…")
+                .replace("{tool}", tool),
+            None,
+        ),
+        _ => (
+            crate::i18n::gettext(locale, "Checking {tool}…").replace("{tool}", tool),
+            None,
+        ),
+    };
+    Some((msg, frac))
+}
+
 fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
-    if app.toasts.is_empty() {
+    let tool_setup = tool_setup_label(app.locale, &app.tool_setup);
+    if app.toasts.is_empty() && tool_setup.is_none() {
         return;
     }
     let palette = app.palette;
@@ -550,6 +601,52 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         .interactable(false)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+            if let Some((label, progress)) = tool_setup {
+                Frame::new()
+                    .fill(palette.overlay)
+                    .stroke(Stroke::new(1.0, palette.outline))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: palette.shadow,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::icon(ui, Icon::Download, 16.0, palette.accent);
+                            let galley = ui.painter().layout(
+                                label,
+                                theme::medium(13.5),
+                                palette.text,
+                                280.0,
+                            );
+                            ui.add(egui::Label::new(galley));
+                        });
+                        if let Some(frac) = progress {
+                            ui.add_space(6.0);
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(180.0), 3.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                CornerRadius::same(2),
+                                palette.surface,
+                            );
+                            let fill_rect = Rect::from_min_size(
+                                bar_rect.min,
+                                vec2(bar_rect.width() * frac, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(
+                                fill_rect,
+                                CornerRadius::same(2),
+                                palette.accent,
+                            );
+                        }
+                    });
+            }
             for toast in &app.toasts {
                 let age = toast.created.elapsed().as_secs_f32();
                 let alpha = if age < 0.15 {
@@ -739,5 +836,46 @@ mod tests {
             assert!(top.color.a() > 0);
             assert_eq!((top.color.r(), top.color.g(), top.color.b()), (0, 0, 0));
         }
+    }
+
+    #[test]
+    fn tool_setup_corner_label_formats_progress_and_hides_when_idle() {
+        use crate::i18n::Locale;
+        use crate::model::ToolSetupState;
+
+        assert_eq!(
+            tool_setup_label(Locale::English, &ToolSetupState::Idle),
+            None
+        );
+        assert_eq!(
+            tool_setup_label(Locale::English, &ToolSetupState::Failed("err".into())),
+            None
+        );
+
+        let (label, frac) = tool_setup_label(
+            Locale::English,
+            &ToolSetupState::Active {
+                tool: "ffmpeg".into(),
+                stage: "downloading".into(),
+                received: 25,
+                total: Some(100),
+            },
+        )
+        .unwrap();
+        assert_eq!(label, "Setting up playback · ffmpeg (25%)");
+        assert_eq!(frac, Some(0.25));
+
+        let (ext_label, ext_frac) = tool_setup_label(
+            Locale::English,
+            &ToolSetupState::Active {
+                tool: "ffmpeg".into(),
+                stage: "extracting".into(),
+                received: 0,
+                total: None,
+            },
+        )
+        .unwrap();
+        assert!(ext_label.contains("Extracting ffmpeg"));
+        assert_eq!(ext_frac, None);
     }
 }

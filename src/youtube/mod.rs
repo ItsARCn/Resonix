@@ -8,6 +8,7 @@ pub mod explore;
 pub mod extractor;
 pub mod models;
 pub mod process;
+pub mod tools;
 pub mod ytdlp;
 
 pub use db::{CachedLyrics, SearchCache};

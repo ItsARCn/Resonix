@@ -69,6 +69,14 @@ pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
         .map_err(|error| error.without_url().to_string())
 }
 
+pub fn build_download_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
+    client_builder(proxy)?
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|error| error.without_url().to_string())
+}
+
 /// Collection mutations must not be replayed after an uncertain response.
 /// Keep the configured proxy and user agent, but disable retries and redirects.
 #[cfg(test)]

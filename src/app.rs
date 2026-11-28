@@ -911,6 +911,9 @@ pub struct App {
     last_update_check: Option<Instant>,
     pub update_checking: bool,
     pub show_update: bool,
+    pub tools_status: crate::model::ToolsSnapshot,
+    pub tool_setup: crate::model::ToolSetupState,
+    tools_boot_checked: bool,
     pub update_download: crate::updates::DownloadState,
     pub update_source: crate::updates::Source,
     /// Whether this copy can install [`App::update`], from the check that
@@ -1541,6 +1544,9 @@ impl App {
             last_update_check: None,
             update_checking: false,
             show_update: false,
+            tools_status: crate::model::ToolsSnapshot::default(),
+            tool_setup: crate::model::ToolSetupState::default(),
+            tools_boot_checked: false,
             update_download: crate::updates::DownloadState::Idle,
             update_source: crate::updates::Source::default(),
             update_support: None,
@@ -2885,7 +2891,10 @@ impl App {
             // Offline, as in demo mode, disk-only audio clearing, colours
             // read from cover art and local update checks still come through.
             if self.offline
-                && !matches!(&event, Event::Accent { .. } | Event::AudioCacheCleared(_))
+                && !matches!(
+                    &event,
+                    Event::Accent { .. } | Event::AudioCacheCleared(_) | Event::ToolsStatus(_)
+                )
                 && (self.update_source.is_github()
                     || !matches!(
                         &event,
@@ -3249,6 +3258,34 @@ impl App {
                         }
                     }
                 }
+                Event::ToolsStatus(status) => {
+                    self.tools_status = status;
+                }
+                Event::ToolsProgress(state) => {
+                    self.tool_setup = state;
+                }
+                Event::ToolsFinished {
+                    manual,
+                    updated,
+                    result,
+                } => match result {
+                    Ok(status) => {
+                        self.tools_status = status;
+                        self.tool_setup = crate::model::ToolSetupState::Idle;
+                        if updated {
+                            self.toast(gettext(self.locale, "Playback components ready"));
+                        } else if manual {
+                            self.toast(gettext(self.locale, "Playback components are up to date"));
+                        }
+                    }
+                    Err(error) => {
+                        self.tool_setup = crate::model::ToolSetupState::Failed(error.clone());
+                        self.toast_error(
+                            gettext(self.locale, "Playback setup failed: {error}")
+                                .replace("{error}", &error),
+                        );
+                    }
+                },
                 Event::DownloadStarted { track_ids } => {
                     for id in track_ids {
                         self.downloading_ids.insert(id);
@@ -4635,6 +4672,11 @@ impl App {
             self.shared_rate_limited_at = Some(Instant::now());
         }
         self.maybe_show_slow_banner(jiff::Timestamp::now());
+
+        if !self.tools_boot_checked && !self.offline && !cfg!(feature = "demo") {
+            self.tools_boot_checked = true;
+            self.backend.send(Command::SyncTools { manual: false });
+        }
 
         // Not on a metered connection or without internet: the check waits
         // for a connection that will do, and checking by hand still works.
@@ -13783,6 +13825,19 @@ impl App {
                 }
             }
             Action::CheckForUpdates => self.check_for_updates(true),
+            Action::SyncTools { manual } => {
+                if !matches!(self.tool_setup, crate::model::ToolSetupState::Active { .. }) {
+                    if manual {
+                        self.tool_setup = crate::model::ToolSetupState::Active {
+                            tool: "yt-dlp".into(),
+                            stage: "checking".into(),
+                            received: 0,
+                            total: None,
+                        };
+                    }
+                    self.backend.send(Command::SyncTools { manual });
+                }
+            }
             Action::ShowUpdate => {
                 self.show_update = true;
                 // The check that finds a release says whether this copy can
@@ -37304,5 +37359,58 @@ mod tests {
         let server_err =
             widgets::sanitize_error_message("500 Internal Server Error", Locale::English);
         assert_eq!(server_err.as_ref(), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn tool_setup_events_update_corner_progress_and_toasts() {
+        use crate::model::{ToolSetupState, ToolsSnapshot};
+
+        let mut app = test_app("tool-setup-events");
+        app.backend.set_offline(true);
+
+        app.handle_backend_events(vec![Event::ToolsProgress(ToolSetupState::Active {
+            tool: "ffmpeg".into(),
+            stage: "downloading".into(),
+            received: 500,
+            total: Some(1000),
+        })]);
+        assert!(matches!(
+            &app.tool_setup,
+            ToolSetupState::Active { tool, received: 500, total: Some(1000), .. } if tool == "ffmpeg"
+        ));
+
+        app.handle_backend_events(vec![Event::ToolsFinished {
+            manual: false,
+            updated: true,
+            result: Ok(ToolsSnapshot {
+                ytdlp_source: "managed".into(),
+                ytdlp_version: Some("2026.11".into()),
+                ffmpeg_source: "managed".into(),
+                ffmpeg_version: Some("7.1".into()),
+                managed_capable: true,
+            }),
+        }]);
+        assert_eq!(app.tool_setup, ToolSetupState::Idle);
+        assert_eq!(app.tools_status.ytdlp_version.as_deref(), Some("2026.11"));
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.kind == ToastKind::Info && t.message == "Playback components ready")
+        );
+
+        app.handle_backend_events(vec![Event::ToolsFinished {
+            manual: true,
+            updated: false,
+            result: Err("network unreachable".into()),
+        }]);
+        assert_eq!(
+            app.tool_setup,
+            ToolSetupState::Failed("network unreachable".into())
+        );
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.kind == ToastKind::Error && t.message.contains("network unreachable"))
+        );
     }
 }

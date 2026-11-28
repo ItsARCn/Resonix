@@ -2265,6 +2265,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let keyboard_shortcuts = gettext(locale, "Keyboard shortcuts");
     let release_notes = gettext(locale, "Release notes");
     let source_code = gettext(locale, "Source code");
+    let tools_summary = format_tools_summary(locale, &app.tools_status);
     let about_rows = [
         RowText::new(
             format!("Resonix {}", env!("CARGO_PKG_VERSION")),
@@ -2272,7 +2273,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ),
         RowText::new(
             format!("{check_for_updates} {checking} {release_notes}"),
-            format!("{keyboard_shortcuts} {source_code}"),
+            format!("{keyboard_shortcuts} {source_code} {tools_summary}"),
         ),
     ];
     if section_matches(&needle, &about, &about_rows) {
@@ -2294,6 +2295,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         theme::regular(13.0),
                         palette.secondary,
                     );
+                    if !tools_summary.is_empty() {
+                        theme::text(ui, &tools_summary, theme::regular(12.0), palette.secondary);
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -2309,6 +2313,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     && !app.update_checking
                 {
                     app.actions.push(Action::CheckForUpdates);
+                }
+                let tools_busy =
+                    matches!(app.tool_setup, crate::model::ToolSetupState::Active { .. });
+                let tools_failed =
+                    matches!(app.tool_setup, crate::model::ToolSetupState::Failed(_));
+                let tools_missing = app.tools_status.ytdlp_version.is_none()
+                    || app.tools_status.ffmpeg_version.is_none();
+                if app.tools_status.managed_capable || tools_busy || tools_failed {
+                    let tools_btn_label = if tools_busy {
+                        gettext(locale, "Updating playback tools…")
+                    } else if tools_failed {
+                        gettext(locale, "Retry playback setup")
+                    } else if tools_missing {
+                        gettext(locale, "Install playback tools")
+                    } else {
+                        gettext(locale, "Update playback tools")
+                    };
+                    if theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Download),
+                        &tools_btn_label,
+                        false,
+                    )
+                    .clicked()
+                        && !tools_busy
+                    {
+                        app.actions.push(Action::SyncTools { manual: true });
+                    }
                 }
                 if theme::soft_button(
                     ui,
@@ -2358,6 +2391,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if changed {
         app.actions.push(Action::SettingsChanged);
     }
+}
+
+fn format_tools_summary(
+    locale: crate::i18n::Locale,
+    status: &crate::model::ToolsSnapshot,
+) -> String {
+    if status.ytdlp_source.is_empty() && status.ffmpeg_source.is_empty() {
+        return String::new();
+    }
+    let format_one = |name: &str, ver: Option<&str>, src: &str| -> String {
+        match ver {
+            Some(v) if src == "managed" => format!("{name} {v} (managed)"),
+            Some(v) => format!("{name} {v}"),
+            None => gettext(locale, "{tool} missing")
+                .replace("{tool}", name)
+                .to_string(),
+        }
+    };
+    format!(
+        "{} · {}",
+        format_one(
+            "yt-dlp",
+            status.ytdlp_version.as_deref(),
+            &status.ytdlp_source
+        ),
+        format_one(
+            "ffmpeg",
+            status.ffmpeg_version.as_deref(),
+            &status.ffmpeg_source
+        ),
+    )
 }
 
 /// The choices for starting with the computer, left to right when side by
