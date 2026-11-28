@@ -19,6 +19,14 @@ finish-args:
   - --own-name=org.mpris.MediaPlayer2.resonix
   - --persist=.local/state
 modules:
+  - name: yt-dlp
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 yt-dlp /app/bin/yt-dlp
+    sources:
+      - type: file
+        url: https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp
+        sha256: e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256
   - name: resonix
     buildsystem: simple
     build-commands:

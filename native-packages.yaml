@@ -96,7 +96,7 @@ nfpm:
       - libgcc
       - libstdc++
       - yt-dlp
-      - ffmpeg-free
+      - "(ffmpeg-free or ffmpeg)"
   rpm:
     buildhost: github-actions
 targets:

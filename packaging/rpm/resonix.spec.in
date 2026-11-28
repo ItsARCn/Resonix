@@ -50,7 +50,7 @@ Requires:       libXi
 Requires:       libXrandr
 Requires:       hicolor-icon-theme
 Requires:       yt-dlp
-Requires:       ffmpeg-free
+Requires:       (ffmpeg-free or ffmpeg)
 
 %description
 Resonix is a small native YouTube Music client for Linux, macOS and Windows. It
