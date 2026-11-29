@@ -71,8 +71,8 @@ pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
 
 pub fn build_download_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45))
         .build()
         .map_err(|error| error.without_url().to_string())
 }

@@ -223,8 +223,6 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 # (src/window.rs), which winit only offers on Windows. winit already
 # compiles this version.
 x11rb = { version = "0.13", default-features = false }
-# Decompresses official .tar.xz FFmpeg builds into Resonix's managed bin directory.
-xz2 = "0.1"
 
 [build-dependencies]
 # Compile the small macOS and Windows Soloist audio adapters.

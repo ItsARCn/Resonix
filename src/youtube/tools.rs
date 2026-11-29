@@ -11,6 +11,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -26,7 +27,8 @@ use crate::settings::ProxyConfig;
 
 const YTDLP_CHECK_INTERVAL_SECS: u64 = 3 * 24 * 60 * 60;
 const PROGRESS_STEP_BYTES: u64 = 128 * 1024;
-const WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const DOWNLOAD_ATTEMPTS: usize = 3;
 
 static INITIAL_INSTALLING: AtomicBool = AtomicBool::new(false);
 static INSTALL_NOTIFY: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
@@ -157,18 +159,67 @@ pub async fn probe_status(data_dir: &Path) -> ToolsSnapshot {
     }
 }
 
+#[derive(Default)]
+struct ParallelProgress {
+    ytdlp: Option<ToolSetupState>,
+    ffmpeg: Option<ToolSetupState>,
+    ytdlp_done: bool,
+    ffmpeg_done: bool,
+}
+
+impl ParallelProgress {
+    fn emit(&self, sink: &mut impl FnMut(ToolSetupState)) {
+        match (&self.ytdlp, &self.ffmpeg) {
+            (
+                Some(ToolSetupState::Active {
+                    received: r1,
+                    total: t1,
+                    stage: s1,
+                    ..
+                }),
+                Some(ToolSetupState::Active {
+                    received: r2,
+                    total: t2,
+                    stage: s2,
+                    ..
+                }),
+            ) if !self.ytdlp_done && !self.ffmpeg_done => {
+                let stage = if s1 == "downloading" || s2 == "downloading" {
+                    "downloading"
+                } else if s1 == "extracting" || s2 == "extracting" {
+                    "extracting"
+                } else {
+                    s1.as_str()
+                };
+                let total = match (t1, t2) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+                sink(ToolSetupState::Active {
+                    tool: "yt-dlp + ffmpeg".into(),
+                    stage: stage.into(),
+                    received: r1 + r2,
+                    total,
+                });
+            }
+            (Some(yt), _) if !self.ytdlp_done => sink(yt.clone()),
+            (_, Some(ff)) if !self.ffmpeg_done => sink(ff.clone()),
+            _ => {}
+        }
+    }
+}
+
 /// Startup & manual orchestration:
 /// - When `manual == false`: installs managed `yt-dlp` and missing `ffmpeg` on
-///   managed platforms (reporting visible progress only when first installing
-///   missing components), and runs a silent 3-day SHA-256 check when `yt-dlp` is
-///   already installed.
+///   managed platforms concurrently when both are missing, and runs a silent
+///   3-day SHA-256 check when `yt-dlp` is already installed.
 /// - When `manual == true`: checks/updates managed `yt-dlp` and installs/repairs
 ///   managed `ffmpeg` if missing, reporting progress throughout.
 pub async fn sync_tools(
     data_dir: &Path,
     proxy: &ProxyConfig,
     manual: bool,
-    mut on_progress: impl FnMut(ToolSetupState),
+    mut on_progress: impl FnMut(ToolSetupState) + Send,
 ) -> Result<(ToolsSnapshot, bool), String> {
     let _guard = sync_mutex().lock().await;
     let initial = probe_status(data_dir).await;
@@ -189,25 +240,70 @@ pub async fn sync_tools(
     let client = crate::http::build_download_client(proxy)?;
     let mut updated_any = false;
 
-    if env_override().is_none() {
-        if need_ytdlp_install {
-            let (_, changed) =
-                install_or_update_ytdlp(data_dir, &client, true, &mut on_progress).await?;
-            updated_any |= changed;
-        } else if manual || ytdlp_check_due(data_dir) {
-            match install_or_update_ytdlp(data_dir, &client, manual, &mut on_progress).await {
-                Ok((_, changed)) => updated_any |= changed,
-                Err(e) if manual => return Err(e),
-                Err(e) => {
-                    log::debug!("background yt-dlp check skipped: {e}");
+    if need_ytdlp_install && need_ffmpeg_install {
+        let shared = Arc::new(Mutex::new((ParallelProgress::default(), &mut on_progress)));
+        let yt_shared = Arc::clone(&shared);
+        let ff_shared = Arc::clone(&shared);
+
+        let yt_fut = async {
+            let res = install_or_update_ytdlp(data_dir, &client, true, |state| {
+                if let Ok(mut guard) = yt_shared.lock() {
+                    let (prog, sink) = &mut *guard;
+                    prog.ytdlp = Some(state);
+                    prog.emit(&mut **sink);
+                }
+            })
+            .await;
+            if let Ok(mut guard) = yt_shared.lock() {
+                guard.0.ytdlp_done = true;
+                let (prog, sink) = &mut *guard;
+                prog.emit(&mut **sink);
+            }
+            res
+        };
+
+        let ff_fut = async {
+            let res = install_ffmpeg(data_dir, &client, |state| {
+                if let Ok(mut guard) = ff_shared.lock() {
+                    let (prog, sink) = &mut *guard;
+                    prog.ffmpeg = Some(state);
+                    prog.emit(&mut **sink);
+                }
+            })
+            .await;
+            if let Ok(mut guard) = ff_shared.lock() {
+                guard.0.ffmpeg_done = true;
+                let (prog, sink) = &mut *guard;
+                prog.emit(&mut **sink);
+            }
+            res
+        };
+
+        let (yt_res, ff_res) = tokio::join!(yt_fut, ff_fut);
+        let _ = yt_res?;
+        ff_res?;
+        updated_any = true;
+    } else {
+        if env_override().is_none() {
+            if need_ytdlp_install {
+                let (_, changed) =
+                    install_or_update_ytdlp(data_dir, &client, true, &mut on_progress).await?;
+                updated_any |= changed;
+            } else if manual || ytdlp_check_due(data_dir) {
+                match install_or_update_ytdlp(data_dir, &client, manual, &mut on_progress).await {
+                    Ok((_, changed)) => updated_any |= changed,
+                    Err(e) if manual => return Err(e),
+                    Err(e) => {
+                        log::debug!("background yt-dlp check skipped: {e}");
+                    }
                 }
             }
         }
-    }
 
-    if ffmpeg_env_override().is_none() && need_ffmpeg_install {
-        install_ffmpeg(data_dir, &client, &mut on_progress).await?;
-        updated_any = true;
+        if need_ffmpeg_install {
+            install_ffmpeg(data_dir, &client, &mut on_progress).await?;
+            updated_any = true;
+        }
     }
 
     let final_status = probe_status(data_dir).await;
@@ -261,7 +357,7 @@ pub(crate) async fn install_or_update_ytdlp(
         });
     }
 
-    let manifest = fetch_text(client, &ytdlp_checksums_url()).await?;
+    let manifest = fetch_text_with_retry(client, &ytdlp_checksums_url()).await?;
     let expected_sha = parse_sha256_manifest(&manifest, YTDLP_ASSET)
         .ok_or_else(|| format!("missing SHA-256 entry for {YTDLP_ASSET}"))?;
 
@@ -275,7 +371,7 @@ pub(crate) async fn install_or_update_ytdlp(
     }
 
     let url = ytdlp_download_url();
-    if let Err(e) = download_and_verify_sha256(
+    if let Err(e) = download_with_retry(
         client,
         &url,
         &expected_sha,
@@ -326,10 +422,9 @@ pub(crate) async fn install_or_update_ytdlp(
 
 #[derive(Clone, Copy)]
 enum FfmpegArchive {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    Gzip,
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     Zip,
-    #[cfg(target_os = "linux")]
-    TarXz,
 }
 
 struct FfmpegSpec {
@@ -339,59 +434,63 @@ struct FfmpegSpec {
 }
 
 async fn resolve_ffmpeg_spec(client: &reqwest::Client) -> Result<FfmpegSpec, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
-        let html = fetch_text(client, "https://ffmpeg.martin-riedl.de/").await?;
-        let arch = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "amd64"
-        };
-        let path = parse_martin_riedl_zip_path(&html, arch)
-            .ok_or_else(|| format!("could not find macOS ({arch}) ffmpeg build URL"))?;
-        let download_url = format!("https://ffmpeg.martin-riedl.de{path}");
-        let sha_text = fetch_text(client, &format!("{download_url}.sha256")).await?;
-        let expected_sha256 = parse_first_sha256(&sha_text)
-            .ok_or_else(|| "invalid macOS ffmpeg SHA-256 checksum".to_string())?;
+        const FFMPEG_BASE: &str =
+            "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download";
+        const ASSET: &str = "ffmpeg-master-latest-winarm64-gpl.zip";
+        let manifest =
+            fetch_text_with_retry(client, &format!("{FFMPEG_BASE}/checksums.sha256")).await?;
+        let expected_sha256 = parse_sha256_manifest(&manifest, ASSET)
+            .ok_or_else(|| format!("missing SHA-256 entry for {ASSET}"))?;
         return Ok(FfmpegSpec {
-            download_url,
+            download_url: format!("{FFMPEG_BASE}/{ASSET}"),
             expected_sha256,
             archive: FfmpegArchive::Zip,
         });
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
     {
-        const FFMPEG_BASE: &str =
-            "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download";
-        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        let (asset, archive) = ("ffmpeg-master-latest-winarm64-gpl.zip", FfmpegArchive::Zip);
+        let _ = client;
+        // Pinned static essentials builds from eugeneware/ffmpeg-static b6.1.1 (~18-28 MB .gz)
+        // with libmp3lame, opus, vorbis, and aac support. Verified against GitHub's release digests.
+        const BASE: &str = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1";
+
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
-        let (asset, archive) = ("ffmpeg-master-latest-win64-gpl.zip", FfmpegArchive::Zip);
+        let (asset, sha) = (
+            "ffmpeg-win32-x64.gz",
+            "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77",
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (asset, sha) = (
+            "ffmpeg-darwin-arm64.gz",
+            "8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa",
+        );
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        let (asset, sha) = (
+            "ffmpeg-darwin-x64.gz",
+            "929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106",
+        );
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (asset, archive) = (
-            "ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
-            FfmpegArchive::TarXz,
+        let (asset, sha) = (
+            "ffmpeg-linux-arm64.gz",
+            "754a678672298bc68156adff58aa7385a592c2b30b1d0ae8750c45c915c4bac0",
         );
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-        let (asset, archive) = (
-            "ffmpeg-master-latest-linux64-gpl.tar.xz",
-            FfmpegArchive::TarXz,
+        let (asset, sha) = (
+            "ffmpeg-linux-x64.gz",
+            "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa",
         );
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         return Err("automatic ffmpeg installation is not configured for this platform".into());
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        {
-            let manifest = fetch_text(client, &format!("{FFMPEG_BASE}/checksums.sha256")).await?;
-            let expected_sha256 = parse_sha256_manifest(&manifest, asset)
-                .ok_or_else(|| format!("missing SHA-256 entry for {asset}"))?;
-            Ok(FfmpegSpec {
-                download_url: format!("{FFMPEG_BASE}/{asset}"),
-                expected_sha256,
-                archive,
-            })
-        }
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        Ok(FfmpegSpec {
+            download_url: format!("{BASE}/{asset}"),
+            expected_sha256: sha.to_string(),
+            archive: FfmpegArchive::Gzip,
+        })
     }
 }
 
@@ -417,7 +516,7 @@ async fn install_ffmpeg(
     });
 
     let spec = resolve_ffmpeg_spec(client).await?;
-    if let Err(e) = download_and_verify_sha256(
+    if let Err(e) = download_with_retry(
         client,
         &spec.download_url,
         &spec.expected_sha256,
@@ -449,10 +548,9 @@ async fn install_ffmpeg(
     let bin_for_extract = tmp_bin.clone();
     let archive_kind = spec.archive;
     let extracted = tokio::task::spawn_blocking(move || match archive_kind {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        FfmpegArchive::Gzip => extract_ffmpeg_from_gz(&archive_for_extract, &bin_for_extract),
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
         FfmpegArchive::Zip => extract_ffmpeg_from_zip(&archive_for_extract, &bin_for_extract),
-        #[cfg(target_os = "linux")]
-        FfmpegArchive::TarXz => extract_ffmpeg_from_tar_xz(&archive_for_extract, &bin_for_extract),
     })
     .await
     .map_err(|e| format!("ffmpeg extraction task failed: {e}"))?;
@@ -486,6 +584,20 @@ async fn install_ffmpeg(
     Ok(version)
 }
 
+async fn fetch_text_with_retry(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+        match fetch_text(client, url).await {
+            Ok(text) => return Ok(text),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
     let resp = client
         .get(url)
@@ -517,6 +629,37 @@ async fn sha256_file(path: &Path) -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+async fn download_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    min_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            let _ = std::fs::remove_file(dest);
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+        match download_and_verify_sha256(
+            client,
+            url,
+            expected_sha256,
+            dest,
+            min_bytes,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 async fn download_and_verify_sha256(
@@ -594,12 +737,6 @@ fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn parse_first_sha256(text: &str) -> Option<String> {
-    let token = text.split_whitespace().next()?;
-    is_valid_sha256(token).then(|| token.to_ascii_lowercase())
-}
-
 pub(crate) fn parse_sha256_manifest(manifest: &str, filename: &str) -> Option<String> {
     for line in manifest.lines() {
         let mut parts = line.split_whitespace();
@@ -624,30 +761,18 @@ pub(crate) fn parse_sha256_manifest(manifest: &str, filename: &str) -> Option<St
     None
 }
 
-#[cfg(any(test, target_os = "macos"))]
-pub(crate) fn parse_martin_riedl_zip_path(html: &str, arch: &str) -> Option<String> {
-    let prefix = format!("/download/macos/{arch}/");
-    let mut fallback = None;
-    let mut rest = html;
-    while let Some(pos) = rest.find(&prefix) {
-        rest = &rest[pos..];
-        let end = rest.find(['"', '\'', '<', '>']).unwrap_or(rest.len());
-        let candidate = &rest[..end];
-        if candidate.ends_with("/ffmpeg.zip") {
-            let folder = &candidate[prefix.len()..candidate.len() - "/ffmpeg.zip".len()];
-            // Prefer tagged release builds (no `_N-` nightly marker) when present.
-            if !folder.contains("_N-") {
-                return Some(candidate.to_string());
-            }
-            if fallback.is_none() {
-                fallback = Some(candidate.to_string());
-            }
-        }
-        rest = &rest[end..];
-    }
-    fallback
+pub(crate) fn extract_ffmpeg_from_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file =
+        std::fs::File::open(archive_path).map_err(|e| format!("failed to open archive: {e}"))?;
+    let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
+    let mut out =
+        std::fs::File::create(dest).map_err(|e| format!("failed to create ffmpeg: {e}"))?;
+    std::io::copy(&mut decoder, &mut out)
+        .map_err(|e| format!("failed to decompress ffmpeg: {e}"))?;
+    Ok(())
 }
 
+#[cfg(any(test, all(target_os = "windows", target_arch = "aarch64")))]
 fn is_ffmpeg_entry(name: &str) -> bool {
     let file_name = Path::new(name)
         .file_name()
@@ -656,7 +781,7 @@ fn is_ffmpeg_entry(name: &str) -> bool {
     file_name == "ffmpeg" || file_name == "ffmpeg.exe"
 }
 
-#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+#[cfg(any(test, all(target_os = "windows", target_arch = "aarch64")))]
 pub(crate) fn extract_ffmpeg_from_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let file =
         std::fs::File::open(archive_path).map_err(|e| format!("failed to open archive: {e}"))?;
@@ -684,36 +809,6 @@ pub(crate) fn extract_ffmpeg_from_zip(archive_path: &Path, dest: &Path) -> Resul
     Err("ffmpeg executable not found inside downloaded zip archive".into())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn extract_ffmpeg_from_tar_xz(archive_path: &Path, dest: &Path) -> Result<(), String> {
-    let file =
-        std::fs::File::open(archive_path).map_err(|e| format!("failed to open archive: {e}"))?;
-    let decoder = xz2::read::XzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("invalid tar.xz archive: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("tar entry error: {e}"))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|e| format!("invalid tar entry path: {e}"))?;
-        let name = path.to_string_lossy();
-        if !is_ffmpeg_entry(&name) {
-            continue;
-        }
-        let mut out =
-            std::fs::File::create(dest).map_err(|e| format!("failed to write ffmpeg: {e}"))?;
-        std::io::copy(&mut entry, &mut out)
-            .map_err(|e| format!("failed to extract ffmpeg: {e}"))?;
-        return Ok(());
-    }
-    Err("ffmpeg executable not found inside downloaded tar.xz archive".into())
-}
-
 fn set_executable(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -728,8 +823,25 @@ fn set_executable(path: &Path) -> Result<(), String> {
 
 fn atomic_replace(tmp: &Path, final_path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
-    let _ = std::fs::remove_file(final_path);
-    std::fs::rename(tmp, final_path)
+    {
+        // Antivirus scanners can briefly hold a handle right after verification.
+        let mut last_err = None;
+        for attempt in 0..6 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = std::fs::remove_file(final_path);
+            match std::fs::rename(tmp, final_path) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, final_path)
+    }
 }
 
 #[cfg(test)]
@@ -779,30 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_martin_riedl_prefers_tagged_release_zip() {
-        let html = r#"
-            <a href="/download/macos/arm64/1795714687_N-129310-g94cafa1805/ffmpeg.zip">master</a>
-            <a href="/download/macos/arm64/1795207104_9.1/ffmpeg.zip">release</a>
-            <a href="/download/macos/amd64/1767299902_N-122320-g38e89fe502/ffmpeg.zip">amd64</a>
-        "#;
-        assert_eq!(
-            parse_martin_riedl_zip_path(html, "arm64").as_deref(),
-            Some("/download/macos/arm64/1795207104_9.1/ffmpeg.zip")
-        );
-        assert_eq!(
-            parse_martin_riedl_zip_path(html, "amd64").as_deref(),
-            Some("/download/macos/amd64/1767299902_N-122320-g38e89fe502/ffmpeg.zip")
-        );
-        assert_eq!(
-            parse_first_sha256(
-                "6f0736d424b7426f8cbb7bba5c5448d94c976c138c669593b1f40ba534ed192f  ffmpeg.zip"
-            )
-            .as_deref(),
-            Some("6f0736d424b7426f8cbb7bba5c5448d94c976c138c669593b1f40ba534ed192f")
-        );
-    }
-
-    #[test]
     fn detect_linux_packaging_respects_flatpak_nixos_distro_and_appimage() {
         #[cfg(target_os = "linux")]
         {
@@ -844,6 +932,21 @@ mod tests {
     }
 
     #[test]
+    fn extract_ffmpeg_from_gz_decompresses_binary() {
+        let dir = TestDir::new("gz");
+        let archive_path = dir.path().join("ffmpeg.gz");
+        let out_path = dir.path().join("ffmpeg.exe");
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            enc.write_all(b"MZ-fake-ffmpeg-static").unwrap();
+            enc.finish().unwrap();
+        }
+        extract_ffmpeg_from_gz(&archive_path, &out_path).unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"MZ-fake-ffmpeg-static");
+    }
+
+    #[test]
     fn extract_ffmpeg_from_zip_picks_binary_only() {
         let dir = TestDir::new("zip");
         let archive_path = dir.path().join("ffmpeg.zip");
@@ -863,29 +966,17 @@ mod tests {
         assert_eq!(std::fs::read(&out_path).unwrap(), b"MZ-fake-ffmpeg");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn extract_ffmpeg_from_tar_xz_picks_binary_only() {
-        let dir = TestDir::new("tarxz");
-        let archive_path = dir.path().join("ffmpeg.tar.xz");
-        let out_path = dir.path().join("ffmpeg");
-        {
-            let file = std::fs::File::create(&archive_path).unwrap();
-            let enc = xz2::write::XzEncoder::new(file, 1);
-            let mut builder = tar::Builder::new(enc);
-
-            let mut header = tar::Header::new_gnu();
-            let data = b"ELF-fake-ffmpeg";
-            header.set_size(data.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, "ffmpeg-master/bin/ffmpeg", &data[..])
-                .unwrap();
-            let enc = builder.into_inner().unwrap();
-            enc.finish().unwrap();
+    fn pinned_ffmpeg_static_digests_are_valid_sha256() {
+        for sha in [
+            "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77",
+            "8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa",
+            "929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106",
+            "754a678672298bc68156adff58aa7385a592c2b30b1d0ae8750c45c915c4bac0",
+            "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa",
+        ] {
+            // Note: catch if any constant is mistyped!
+            assert!(is_valid_sha256(sha), "invalid digest constant: {sha}");
         }
-        extract_ffmpeg_from_tar_xz(&archive_path, &out_path).unwrap();
-        assert_eq!(std::fs::read(&out_path).unwrap(), b"ELF-fake-ffmpeg");
     }
 }
