@@ -19,6 +19,9 @@ nfpm:
   homepage: https://github.com/ItsARCn/Resonix
   description: A native YouTube Music client
   license: MIT
+  scripts:
+    postinstall: packaging/linux/refresh-desktop.sh
+    postremove: packaging/linux/refresh-desktop.sh
   contents:
   # A glob source makes nFPM append its basename to the destination directory.
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/resonix"
@@ -73,6 +76,7 @@ nfpm:
       - libpipewire-0.3-0t64 | libpipewire-0.3-0
       - libgcc-s1
       - libstdc++6
+      - hicolor-icon-theme
       - yt-dlp
       - ffmpeg
     rpm:
@@ -95,6 +99,7 @@ nfpm:
       - pipewire-libs
       - libgcc
       - libstdc++
+      - hicolor-icon-theme
       - yt-dlp
       - "(ffmpeg-free or ffmpeg)"
   rpm:
