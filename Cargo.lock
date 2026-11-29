@@ -4948,7 +4948,7 @@ dependencies = [
 
 [[package]]
 name = "resonix"
-version = "0.17.5"
+version = "0.17.6"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
