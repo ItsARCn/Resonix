@@ -15,7 +15,7 @@ cask "resonix" do
   app "Resonix.app"
 
   zap trash: [
-    "~/Library/Application Support/me.paolino.resonix",
-    "~/Library/Caches/me.paolino.resonix",
+    "~/Library/Application Support/io.github.itsarcn.Resonix",
+    "~/Library/Caches/io.github.itsarcn.Resonix",
   ]
 end

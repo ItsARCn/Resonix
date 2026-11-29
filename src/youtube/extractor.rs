@@ -15,7 +15,6 @@ async fn run_ytdlp_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, AppError> {
-    super::tools::wait_if_installing().await;
     tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| AppError::Extraction("yt-dlp timed out".into()))?
@@ -39,9 +38,18 @@ impl Extractor {
         super::ytdlp::resolve_bin(Some(&self.managed))
     }
 
+    /// Wait for any active startup tool installation before resolving `bin()`
+    /// so we never bake bare `"yt-dlp"` into a `Command` that installs moments later.
+    async fn command(&self) -> Result<Command, AppError> {
+        super::tools::wait_if_installing()
+            .await
+            .map_err(AppError::Extraction)?;
+        Ok(Command::new(self.bin()))
+    }
+
     /// Search YouTube Music specifically for tracks.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<YtTrack>, AppError> {
-        let mut cmd = Command::new(self.bin());
+        let mut cmd = self.command().await?;
         cmd.no_window()
             .args([
                 &format!("https://music.youtube.com/search?q={}", encode_query(query)),
@@ -74,7 +82,7 @@ impl Extractor {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let mut cmd = Command::new(self.bin());
+        let mut cmd = self.command().await?;
         cmd.no_window()
             .args([
                 &format!("ytsearch{limit}:{query}"),
@@ -98,7 +106,7 @@ impl Extractor {
 
     /// Fetch metadata for a single video/track.
     pub async fn metadata(&self, video_id: &str) -> Result<YtTrack, AppError> {
-        let mut cmd = Command::new(self.bin());
+        let mut cmd = self.command().await?;
         cmd.no_window()
             .args([
                 &format!("https://www.youtube.com/watch?v={video_id}"),
@@ -131,7 +139,9 @@ impl Extractor {
 
     pub async fn get_subtitles(&self, video_id: &str, lang: &str) -> Result<String, AppError> {
         let tmp = std::env::temp_dir();
-        let output = Command::new(self.bin())
+        let output = self
+            .command()
+            .await?
             .no_window()
             .args([
                 &format!("https://www.youtube.com/watch?v={video_id}"),
@@ -191,7 +201,7 @@ impl Extractor {
         &self,
         url: &str,
     ) -> Result<(String, Option<String>, Vec<YtTrack>), AppError> {
-        let mut cmd = Command::new(self.bin());
+        let mut cmd = self.command().await?;
         cmd.no_window()
             .args([
                 url,

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// logs of its runs.
 const FOLDERS: fastframe_dirs::App = fastframe_dirs::App {
     not_copied: &["instance", "resonix.log", "panic.log"],
-    ..fastframe_dirs::App::new("resonix", "me", "paolino", "resonix")
+    ..fastframe_dirs::App::new("resonix", "io.github.itsarcn", "", "Resonix")
 };
 
 #[derive(Clone, Debug)]
@@ -414,11 +414,12 @@ mod tests {
         );
     }
 
-    /// Installed copies, and every copy on Linux and macOS, keep the folders
-    /// they always had.
+    /// Installed copies use the app's own project directories (`Resonix` on
+    /// Windows, `io.github.itsarcn.Resonix` on macOS, `resonix` on Linux).
     #[test]
-    fn the_per_user_folders_are_the_ones_resonix_always_used() {
-        let Some(project) = directories::ProjectDirs::from("me", "paolino", "resonix") else {
+    fn the_per_user_folders_match_resonix_project_dirs() {
+        let Some(project) = directories::ProjectDirs::from("io.github.itsarcn", "", "Resonix")
+        else {
             return;
         };
         let dirs = AppDirs::installed();
@@ -428,5 +429,6 @@ mod tests {
             project.state_dir().unwrap_or(project.data_local_dir())
         );
         assert_eq!(dirs.cache, project.cache_dir());
+        assert!(!dirs.state.to_string_lossy().contains("paolino"));
     }
 }

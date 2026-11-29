@@ -110,7 +110,17 @@ impl DownloadManager {
         });
 
         let permit = self.sem.clone().acquire_owned().await;
-        super::tools::wait_if_installing().await;
+        if let Err(err) = super::tools::wait_if_installing().await {
+            drop(permit);
+            self.finish(&track_id);
+            cleanup_partials(&self.dir, &track_id);
+            on_progress(DownloadProgress {
+                track_id,
+                status: "error".into(),
+                percent: 0.0,
+            });
+            return Err(err);
+        }
         let bin = super::ytdlp::resolve_bin(Some(&self.managed_ytdlp));
         let ffmpeg_loc = super::ytdlp::ffmpeg_location_arg(Some(&self.managed_ffmpeg));
         let result = run_ytdlp(

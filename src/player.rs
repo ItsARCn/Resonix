@@ -1433,7 +1433,9 @@ async fn prepare_audio_track(
     }
 
     // 3. Download to temporary staging dir and move atomically into cache_dir.
-    crate::youtube::tools::wait_if_installing().await;
+    crate::youtube::tools::wait_if_installing()
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
     tokio::fs::create_dir_all(cache_dir).await?;
     let tmp_dir = cache_dir.join(format!(".tmp-{track_gen}"));
     tokio::fs::create_dir_all(&tmp_dir).await?;

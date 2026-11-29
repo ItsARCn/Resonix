@@ -1,16 +1,16 @@
 //! Managed runtime installer and updater for `yt-dlp` and `ffmpeg`.
 //!
 //! Policy:
-//! - Windows, macOS, and Linux AppImage / standalone installs manage `yt-dlp`
-//!   in `<state_dir>/bin/` (and install `ffmpeg` there if missing from PATH)
-//!   so playback works immediately without system package managers or admin
-//!   prompts, and `yt-dlp` updates automatically in the background.
+//! - Windows, macOS, and Linux AppImage / standalone installs manage both
+//!   `yt-dlp` and `ffmpeg` inside `<state_dir>/bin/` so playback works cleanly
+//!   without depending on arbitrary system versions or admin prompts, and
+//!   `yt-dlp` updates automatically in the background.
 //! - Packaged Linux installs (Flatpak, NixOS, `.deb`, `.rpm`, Arch) keep using
 //!   system/sandbox binaries and do not download extra copies unless overridden.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,12 +27,15 @@ use crate::settings::ProxyConfig;
 
 const YTDLP_CHECK_INTERVAL_SECS: u64 = 3 * 24 * 60 * 60;
 const PROGRESS_STEP_BYTES: u64 = 128 * 1024;
-const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_ATTEMPTS: usize = 3;
+const PARALLEL_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_CONNECTIONS: usize = 4;
 
 static INITIAL_INSTALLING: AtomicBool = AtomicBool::new(false);
 static INSTALL_NOTIFY: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
 static SYNC_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+static LAST_SETUP_ERROR: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 
 fn notify() -> &'static Notify {
     INSTALL_NOTIFY.get_or_init(Notify::new)
@@ -42,10 +45,21 @@ fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
     SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn last_setup_error() -> &'static Mutex<Option<String>> {
+    LAST_SETUP_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+fn set_last_setup_error(err: Option<String>) {
+    if let Ok(mut guard) = last_setup_error().lock() {
+        *guard = err;
+    }
+}
+
 struct InitialInstallGuard;
 
 impl InitialInstallGuard {
     fn acquire() -> Self {
+        set_last_setup_error(None);
         INITIAL_INSTALLING.store(true, Ordering::SeqCst);
         Self
     }
@@ -58,23 +72,33 @@ impl Drop for InitialInstallGuard {
     }
 }
 
-/// If Resonix is actively performing first-run tool installation, wait for it
-/// to finish before spawning `yt-dlp` so early Play clicks succeed smoothly.
-pub async fn wait_if_installing() {
-    if !INITIAL_INSTALLING.load(Ordering::SeqCst) {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
-    while INITIAL_INSTALLING.load(Ordering::SeqCst) {
-        let notified = notify().notified();
-        if !INITIAL_INSTALLING.load(Ordering::SeqCst) {
-            break;
+/// Wait for an active startup tool installation to finish before resolving or
+/// spawning `yt-dlp`, returning a clear error if setup failed or timed out.
+pub async fn wait_if_installing() -> Result<(), String> {
+    if INITIAL_INSTALLING.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        while INITIAL_INSTALLING.load(Ordering::SeqCst) {
+            let notified = notify().notified();
+            if !INITIAL_INSTALLING.load(Ordering::SeqCst) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(
+                    "Playback components are still downloading. Please try again in a moment."
+                        .into(),
+                );
+            }
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-            break;
-        }
     }
+    if let Ok(guard) = last_setup_error().lock()
+        && let Some(err) = guard.as_ref()
+    {
+        return Err(format!(
+            "Playback setup failed ({err}). Retry in Settings under About."
+        ));
+    }
+    Ok(())
 }
 
 /// Whether this build should manage its own `yt-dlp` / missing `ffmpeg` copy
@@ -209,12 +233,16 @@ impl ParallelProgress {
     }
 }
 
+fn needs_managed_install(has_override: bool, source: &str) -> bool {
+    !has_override && source != "managed"
+}
+
 /// Startup & manual orchestration:
-/// - When `manual == false`: installs managed `yt-dlp` and missing `ffmpeg` on
-///   managed platforms concurrently when both are missing, and runs a silent
-///   3-day SHA-256 check when `yt-dlp` is already installed.
+/// - When `manual == false`: installs Resonix-managed `yt-dlp` and `ffmpeg`
+///   concurrently on managed platforms whenever either is not yet managed, and
+///   runs a silent 3-day SHA-256 check when `yt-dlp` is already installed.
 /// - When `manual == true`: checks/updates managed `yt-dlp` and installs/repairs
-///   managed `ffmpeg` if missing, reporting progress throughout.
+///   managed `ffmpeg` if needed, reporting progress throughout.
 pub async fn sync_tools(
     data_dir: &Path,
     proxy: &ProxyConfig,
@@ -222,22 +250,34 @@ pub async fn sync_tools(
     mut on_progress: impl FnMut(ToolSetupState) + Send,
 ) -> Result<(ToolsSnapshot, bool), String> {
     let _guard = sync_mutex().lock().await;
+    cleanup_stale_staging_files(&data_dir.join("bin"));
     let initial = probe_status(data_dir).await;
     if !initial.managed_capable {
+        set_last_setup_error(None);
         return Ok((initial, false));
     }
 
-    let need_ytdlp_install = env_override().is_none() && initial.ytdlp_source != "managed";
-    let need_ffmpeg_install = ffmpeg_env_override().is_none() && initial.ffmpeg_source == "missing";
+    let need_ytdlp_install = needs_managed_install(env_override().is_some(), &initial.ytdlp_source);
+    let need_ffmpeg_install =
+        needs_managed_install(ffmpeg_env_override().is_some(), &initial.ffmpeg_source);
     let is_initial_setup = need_ytdlp_install || need_ffmpeg_install;
 
     let _gate = if is_initial_setup {
         Some(InitialInstallGuard::acquire())
     } else {
+        set_last_setup_error(None);
         None
     };
 
-    let client = crate::http::build_download_client(proxy)?;
+    let client = match crate::http::build_download_client(proxy) {
+        Ok(c) => c,
+        Err(e) => {
+            if is_initial_setup {
+                set_last_setup_error(Some(e.clone()));
+            }
+            return Err(e);
+        }
+    };
     let mut updated_any = false;
 
     if need_ytdlp_install && need_ffmpeg_install {
@@ -280,15 +320,21 @@ pub async fn sync_tools(
         };
 
         let (yt_res, ff_res) = tokio::join!(yt_fut, ff_fut);
-        let _ = yt_res?;
-        ff_res?;
+        if let Err(e) = yt_res.and(ff_res) {
+            set_last_setup_error(Some(e.clone()));
+            return Err(e);
+        }
         updated_any = true;
     } else {
         if env_override().is_none() {
             if need_ytdlp_install {
-                let (_, changed) =
-                    install_or_update_ytdlp(data_dir, &client, true, &mut on_progress).await?;
-                updated_any |= changed;
+                match install_or_update_ytdlp(data_dir, &client, true, &mut on_progress).await {
+                    Ok((_, changed)) => updated_any |= changed,
+                    Err(e) => {
+                        set_last_setup_error(Some(e.clone()));
+                        return Err(e);
+                    }
+                }
             } else if manual || ytdlp_check_due(data_dir) {
                 match install_or_update_ytdlp(data_dir, &client, manual, &mut on_progress).await {
                     Ok((_, changed)) => updated_any |= changed,
@@ -301,13 +347,35 @@ pub async fn sync_tools(
         }
 
         if need_ffmpeg_install {
-            install_ffmpeg(data_dir, &client, &mut on_progress).await?;
+            if let Err(e) = install_ffmpeg(data_dir, &client, &mut on_progress).await {
+                if is_initial_setup {
+                    set_last_setup_error(Some(e.clone()));
+                }
+                return Err(e);
+            }
             updated_any = true;
         }
     }
 
+    set_last_setup_error(None);
     let final_status = probe_status(data_dir).await;
     Ok((final_status, updated_any))
+}
+
+fn cleanup_stale_staging_files(bin_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("yt-dlp.download-")
+            || name.starts_with("ffmpeg.download-")
+            || name.starts_with("ffmpeg.archive-")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn check_stamp_path(data_dir: &Path) -> PathBuf {
@@ -390,7 +458,7 @@ pub(crate) async fn install_or_update_ytdlp(
     )
     .await
     {
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_file_retry(&tmp_path).await;
         return Err(e);
     }
 
@@ -533,7 +601,7 @@ async fn install_ffmpeg(
     )
     .await
     {
-        let _ = std::fs::remove_file(&archive_path);
+        remove_file_retry(&archive_path).await;
         return Err(e);
     }
 
@@ -555,9 +623,9 @@ async fn install_ffmpeg(
     .await
     .map_err(|e| format!("ffmpeg extraction task failed: {e}"))?;
 
-    let _ = std::fs::remove_file(&archive_path);
+    remove_file_retry(&archive_path).await;
     if let Err(e) = extracted {
-        let _ = std::fs::remove_file(&tmp_bin);
+        remove_file_retry(&tmp_bin).await;
         return Err(e);
     }
 
@@ -631,6 +699,57 @@ async fn sha256_file(path: &Path) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
+async fn remove_file_retry(path: &Path) {
+    // On Windows, `tokio::fs::File` closes handles asynchronously on drop and
+    // antivirus scanners may briefly inspect newly written temp files.
+    for attempt in 0..8 {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 7 => tokio::time::sleep(Duration::from_millis(80)).await,
+            Err(_) => return,
+        }
+    }
+}
+
+fn split_byte_ranges(total: u64, parts: usize) -> Vec<(u64, u64)> {
+    if total == 0 || parts <= 1 {
+        return if total == 0 {
+            Vec::new()
+        } else {
+            vec![(0, total - 1)]
+        };
+    }
+    let parts = (parts as u64).min(total);
+    let base = total / parts;
+    let rem = total % parts;
+    let mut out = Vec::with_capacity(parts as usize);
+    let mut offset = 0u64;
+    for i in 0..parts {
+        let len = base + u64::from(i < rem);
+        out.push((offset, offset + len - 1));
+        offset += len;
+    }
+    out
+}
+
+async fn probe_parallel_download(client: &reqwest::Client, url: &str) -> Option<(String, u64)> {
+    let resp = client.head(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let accepts_ranges = resp
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+    let total = resp.content_length()?;
+    if !accepts_ranges || total < PARALLEL_THRESHOLD_BYTES {
+        return None;
+    }
+    Some((resp.url().to_string(), total))
+}
+
 async fn download_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -639,10 +758,31 @@ async fn download_with_retry(
     min_bytes: u64,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
+    if let Some((resolved_url, total)) = probe_parallel_download(client, url).await
+        && total >= min_bytes
+    {
+        match download_parallel_ranges(
+            client,
+            &resolved_url,
+            total,
+            expected_sha256,
+            dest,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                log::debug!("parallel range download fell back to single stream: {e}");
+                remove_file_retry(dest).await;
+            }
+        }
+    }
+
     let mut last_err = String::new();
     for attempt in 0..DOWNLOAD_ATTEMPTS {
         if attempt > 0 {
-            let _ = std::fs::remove_file(dest);
+            remove_file_retry(dest).await;
             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
         }
         match download_and_verify_sha256(
@@ -656,7 +796,186 @@ async fn download_with_retry(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
+            Err(e) => {
+                remove_file_retry(dest).await;
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn download_parallel_ranges(
+    client: &reqwest::Client,
+    resolved_url: &str,
+    total: u64,
+    expected_sha256: &str,
+    dest: &Path,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    let ranges = split_byte_ranges(total, PARALLEL_CONNECTIONS);
+    let parts: Vec<PathBuf> = (0..ranges.len())
+        .map(|i| PathBuf::from(format!("{}.part{i}", dest.display())))
+        .collect();
+    let received_total = Arc::new(AtomicU64::new(0));
+    let mut set = tokio::task::JoinSet::new();
+
+    on_progress(0, Some(total));
+    for ((start, end), part_path) in ranges.into_iter().zip(parts.iter().cloned()) {
+        let client = client.clone();
+        let url = resolved_url.to_string();
+        let counter = Arc::clone(&received_total);
+        set.spawn(async move {
+            download_range_with_retry(&client, &url, start, end, &part_path, &counter).await
+        });
+    }
+
+    let mut last_reported = 0u64;
+    let mut failed: Option<String> = None;
+    loop {
+        tokio::select! {
+            res = set.join_next() => {
+                match res {
+                    Some(Ok(Ok(()))) => {
+                        let done = received_total.load(Ordering::Relaxed);
+                        on_progress(done, Some(total));
+                    }
+                    Some(Ok(Err(e))) => {
+                        failed = Some(e);
+                        set.abort_all();
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        failed = Some(format!("download task error: {e}"));
+                        set.abort_all();
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                let done = received_total.load(Ordering::Relaxed);
+                if done.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                    last_reported = done;
+                    on_progress(done, Some(total));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = failed {
+        while set.join_next().await.is_some() {}
+        for part in &parts {
+            remove_file_retry(part).await;
+        }
+        return Err(err);
+    }
+
+    on_progress(total, Some(total));
+    let dest_owned = dest.to_path_buf();
+    let parts_for_merge = parts.clone();
+    let expected = expected_sha256.to_string();
+    let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        let out_file = std::fs::File::create(&dest_owned)
+            .map_err(|e| format!("failed to create file: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        for part in &parts_for_merge {
+            let mut f =
+                std::fs::File::open(part).map_err(|e| format!("failed to read chunk: {e}"))?;
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("failed to write file: {e}"))?;
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush file: {e}"))?;
+        let actual = hex_lower(&hasher.finalize());
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "SHA-256 verification failed (expected {expected}, got {actual})"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("merge task failed: {e}"))?;
+
+    for part in &parts {
+        remove_file_retry(part).await;
+    }
+    merged
+}
+
+async fn download_range_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    dest: &Path,
+    counter: &AtomicU64,
+) -> Result<(), String> {
+    let expected_len = end - start + 1;
+    let mut last_err = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            remove_file_retry(dest).await;
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+        let mut written = 0u64;
+        let res = async {
+            let mut resp = client
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(|e| format!("download failed: {e}"))?;
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!("server returned HTTP {} for range", resp.status()));
+            }
+            let raw_file = tokio::fs::File::create(dest)
+                .await
+                .map_err(|e| format!("failed to create chunk: {e}"))?;
+            let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("download failed: {e}"))?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("failed to write chunk: {e}"))?;
+                let len = chunk.len() as u64;
+                written += len;
+                counter.fetch_add(len, Ordering::Relaxed);
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("failed to flush chunk: {e}"))?;
+            if written != expected_len {
+                return Err(format!(
+                    "chunk length mismatch (expected {expected_len}, got {written})"
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                counter.fetch_sub(written, Ordering::Relaxed);
+                remove_file_retry(dest).await;
+                last_err = e;
+            }
         }
     }
     Err(last_err)
@@ -679,9 +998,10 @@ async fn download_and_verify_sha256(
         return Err(format!("download failed: HTTP {}", resp.status()));
     }
     let total = resp.content_length();
-    let mut file = tokio::fs::File::create(dest)
+    let raw_file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("failed to create file: {e}"))?;
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
     let mut hasher = Sha256::new();
     let mut received = 0u64;
     let mut last_reported = 0u64;
@@ -705,7 +1025,10 @@ async fn download_and_verify_sha256(
     file.flush()
         .await
         .map_err(|e| format!("failed to flush file: {e}"))?;
-    drop(file);
+    file.into_inner()
+        .sync_data()
+        .await
+        .map_err(|e| format!("failed to sync file: {e}"))?;
     on_progress(received, total);
 
     if received < min_bytes {
@@ -762,13 +1085,17 @@ pub(crate) fn parse_sha256_manifest(manifest: &str, filename: &str) -> Option<St
 }
 
 pub(crate) fn extract_ffmpeg_from_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::Write;
     let file =
         std::fs::File::open(archive_path).map_err(|e| format!("failed to open archive: {e}"))?;
     let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
-    let mut out =
+    let out_file =
         std::fs::File::create(dest).map_err(|e| format!("failed to create ffmpeg: {e}"))?;
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, out_file);
     std::io::copy(&mut decoder, &mut out)
         .map_err(|e| format!("failed to decompress ffmpeg: {e}"))?;
+    out.flush()
+        .map_err(|e| format!("failed to flush ffmpeg: {e}"))?;
     Ok(())
 }
 
@@ -978,5 +1305,24 @@ mod tests {
             // Note: catch if any constant is mistyped!
             assert!(is_valid_sha256(sha), "invalid digest constant: {sha}");
         }
+    }
+
+    #[test]
+    fn needs_managed_install_replaces_system_copy_unless_overridden() {
+        assert!(needs_managed_install(false, "missing"));
+        assert!(needs_managed_install(false, "system"));
+        assert!(!needs_managed_install(false, "managed"));
+        assert!(!needs_managed_install(true, "system"));
+        assert!(!needs_managed_install(true, "missing"));
+    }
+
+    #[test]
+    fn split_byte_ranges_covers_exact_file_length() {
+        assert_eq!(split_byte_ranges(0, 4), Vec::<(u64, u64)>::new());
+        assert_eq!(
+            split_byte_ranges(10, 4),
+            vec![(0, 2), (3, 5), (6, 7), (8, 9)]
+        );
+        assert_eq!(split_byte_ranges(3, 4), vec![(0, 0), (1, 1), (2, 2)]);
     }
 }
