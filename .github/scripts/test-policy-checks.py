@@ -256,12 +256,23 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(ci_scope.scope("pull_request", ["src/player.rs"], set()), (True, ci_scope.PULL_REQUEST))
 
     def test_main_and_the_label_test_everywhere(self):
-        self.assertEqual(ci_scope.scope("push", ["src/player.rs"], set()), (True, ci_scope.EVERYTHING))
+        self.assertEqual(ci_scope.scope("push", ["src/player.rs"], set()), (True, ci_scope.MAIN_DEFAULT))
+        self.assertEqual(ci_scope.scope("workflow_dispatch", ["src/player.rs"], set()), (True, ci_scope.EVERYTHING))
         self.assertEqual(ci_scope.scope("pull_request", ["src/player.rs"], {"all-platforms"}), (True, ci_scope.EVERYTHING))
 
-    def test_dependencies_and_ci_test_everywhere(self):
-        for path in ["Cargo.lock", ".cargo/config.toml", ".github/workflows/ci.yml"]:
+    def test_dependencies_packaging_and_ci_test_everywhere(self):
+        for path in [
+            "Cargo.lock",
+            "Cargo.toml",
+            ".cargo/config.toml",
+            "packaging/windows/resonix.wxs",
+            ".github/workflows/ci.yml",
+        ]:
             self.assertEqual(ci_scope.scope("pull_request", [path], set())[1], ci_scope.EVERYTHING)
+            self.assertEqual(ci_scope.scope("push", [path], set())[1], ci_scope.EVERYTHING)
+        self.assertFalse(ci_scope.run_msi_tests("push", ["src/player.rs"], set()))
+        self.assertTrue(ci_scope.run_msi_tests("push", ["Cargo.toml"], set()))
+        self.assertTrue(ci_scope.run_msi_tests("push", ["packaging/windows/resonix.wxs"], set()))
 
     def test_macos_code_adds_macos(self):
         _code, systems = ci_scope.scope("pull_request", ["src/platform/macos.rs"], set())

@@ -71,6 +71,7 @@ jobs:
     outputs:
       code: ${{ steps.scope.outputs.code }}
       platforms: ${{ steps.scope.outputs.platforms }}
+      msi: ${{ steps.scope.outputs.msi }}
     steps:
       - uses: actions/checkout@v7
       - id: scope
@@ -170,8 +171,11 @@ jobs:
         with:
           cache-generation: test-v1
       # The demo feature carries the headless render test that lays out every
-      # page, panel, and dialog without a display.
+      # page, panel, and dialog without a display. Ubuntu tests both feature
+      # sets; Windows and macOS test `--all-features` and compile default
+      # features below in the runtime/bundle checks.
       - name: Tests (default features)
+        if: runner.os == 'Linux'
         run: mbx test --locked --all-targets
       - name: Tests (all features)
         run: mbx test --locked --all-targets --all-features
@@ -179,8 +183,9 @@ jobs:
         if: runner.os == 'Windows' || runner.os == 'macOS'
         # Switching feature sets can relink the test binary on a cold runner.
         timeout-minutes: 5
-        run: mbx test --locked --lib credentials::tests::native_store_round_trip -- --ignored --exact
+        run: mbx test --locked --all-features --lib credentials::tests::native_store_round_trip -- --ignored --exact
       - name: Documentation tests
+        if: runner.os == 'Linux'
         run: mbx test --locked --all-features --doc
       # A build can pass while importing Microsoft's C++ runtime, then fail on
       # a clean user's machine. Inspect the executable CI actually produced.
@@ -197,7 +202,7 @@ jobs:
           if ($headers -notmatch $machine) { throw "resonix.exe is not built for $env:RUNNER_ARCH`:`n$headers" }
 
       - name: Windows installer syntax and renamed inputs
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.scope.outputs.msi == 'true'
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
@@ -210,11 +215,11 @@ jobs:
       # The Windows Installer package, which native-packages builds as the
       # release does (native-packages.yaml), from the executable built above.
       - uses: ruby/setup-ruby@v1
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.scope.outputs.msi == 'true'
         with:
           ruby-version: '4.0'
       - name: Windows Installer package
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.scope.outputs.msi == 'true'
         shell: pwsh
         run: |
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
@@ -235,7 +240,7 @@ jobs:
       # an identity of their own: a running copy, a portable copy, and an
       # Inno Setup install it takes over (#766 and the updater's contract).
       - name: Windows Installer install, update and uninstall
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.scope.outputs.msi == 'true'
         shell: pwsh
         run: |
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source

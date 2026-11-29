@@ -24,14 +24,32 @@ import subprocess
 LABEL = "all-platforms"
 LINUX = "ubuntu-latest"
 PULL_REQUEST = [LINUX, "windows-latest"]
+MAIN_DEFAULT = [LINUX, "macos-latest", "windows-latest"]
 EVERYTHING = [LINUX, "macos-latest", "windows-latest", "windows-11-arm"]
 NO_BUILD = ["docs/*", "*.md", ".github/*"]
-FULL = ["Cargo.toml", "Cargo.lock", ".cargo/*", "rust-toolchain*", "build.rs", ".github/workflows/ci.yml"]
+FULL = [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/*",
+    "rust-toolchain*",
+    "build.rs",
+    "packaging/*",
+    "native-packages.yaml",
+    ".github/workflows/ci.yml",
+]
+MSI_TRIGGER = ["Cargo.toml", "packaging/windows/*", "native-packages.yaml"]
 
 
 def matches(path, globs):
     """fnmatch's * crosses folders, so docs/* is the whole site."""
     return any(fnmatch.fnmatch(path, glob) for glob in globs)
+
+
+def run_msi_tests(event, paths, labels):
+    """Whether full MSI build/install/uninstall tests are needed."""
+    if event == "workflow_dispatch" or paths is None or LABEL in labels:
+        return True
+    return any(matches(path, MSI_TRIGGER) for path in paths)
 
 
 def scope(event, paths, labels):
@@ -41,10 +59,12 @@ def scope(event, paths, labels):
     """
     if paths and all(matches(path, NO_BUILD) and not matches(path, FULL) for path in paths):
         return False, [LINUX]
-    if event != "pull_request" or paths is None or LABEL in labels:
+    if event == "workflow_dispatch" or paths is None or LABEL in labels:
         return True, EVERYTHING
     if any(matches(path, FULL) for path in paths):
         return True, EVERYTHING
+    if event != "pull_request":
+        return True, list(MAIN_DEFAULT)
     systems = list(PULL_REQUEST)
     if any("macos" in path.lower() for path in paths):
         systems.insert(1, "macos-latest")
@@ -80,10 +100,14 @@ def main():
     labels = set()
     if args.event == "pull_request":
         labels = set(api(f"repos/{args.repo}/issues/{args.pr}/labels", ".[].name"))
-    code, platforms = scope(args.event, changed(args), labels)
-    print(f"Rust checks: {code}. Test systems: {', '.join(platforms)}.")
+    paths = changed(args)
+    code, platforms = scope(args.event, paths, labels)
+    msi = run_msi_tests(args.event, paths, labels)
+    print(f"Rust checks: {code}. Test systems: {', '.join(platforms)}. MSI checks: {msi}.")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        out.write(f"code={json.dumps(code)}\nplatforms={json.dumps(platforms)}\n")
+        out.write(
+            f"code={json.dumps(code)}\nplatforms={json.dumps(platforms)}\nmsi={json.dumps(msi)}\n"
+        )
 
 
 if __name__ == "__main__":
