@@ -22,6 +22,7 @@ async fn run_ytdlp_with_timeout(
 }
 
 pub struct Extractor {
+    data_dir: PathBuf,
     /// App-managed yt-dlp location. Resolution happens per spawn so a
     /// runtime update takes effect without restart.
     managed: PathBuf,
@@ -30,8 +31,13 @@ pub struct Extractor {
 impl Extractor {
     pub fn new(data_dir: &std::path::Path) -> Self {
         Self {
+            data_dir: data_dir.to_path_buf(),
             managed: super::ytdlp::managed_bin_path(data_dir),
         }
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     pub fn bin(&self) -> String {

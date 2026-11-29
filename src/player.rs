@@ -544,7 +544,7 @@ impl Engine {
         });
 
         let cache_dir = config.effective_cache_dir();
-        let state_dir = config.volume_dir.clone();
+        let state_dir = extractor.data_dir().to_path_buf();
         let cache_limit = config.audio_cache_limit;
         let engine_state = Arc::clone(&state);
         let engine_queue = Arc::clone(&queue);
@@ -1856,5 +1856,30 @@ mod tests {
             vec!["spotify:track:dQw4w9WgXcQ".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extractor_data_dir_matches_managed_tools_and_downloads() {
+        let base =
+            std::env::temp_dir().join(format!("resonix-player-state-{}", std::process::id()));
+        let state_dir = base.join("state");
+        let volume_dir = state_dir.join("volume");
+        let extractor = Extractor::new(&state_dir);
+
+        assert_eq!(extractor.data_dir(), state_dir);
+        assert_ne!(extractor.data_dir(), volume_dir);
+        assert_eq!(
+            ytdlp::managed_bin_path(extractor.data_dir()).parent(),
+            Some(state_dir.join("bin").as_path())
+        );
+        assert_eq!(
+            ytdlp::managed_ffmpeg_path(extractor.data_dir()).parent(),
+            Some(state_dir.join("bin").as_path())
+        );
+        assert_eq!(
+            DownloadManager::new(extractor.data_dir()).path_for("abc"),
+            state_dir.join("downloads").join("abc.mp3")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
