@@ -207,6 +207,397 @@ pub fn set_fixed_size(on: bool) {
     FIXED_SIZE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Computes a clamped physical size and position so an unmaximized window
+/// stays within `work`, returning `None` for each axis that already fits.
+fn clamped_window_bounds(
+    outer: egui::Rect,
+    work: egui::Rect,
+    min_size: egui::Vec2,
+) -> (Option<egui::Vec2>, Option<egui::Pos2>) {
+    if !work.is_positive() || !outer.is_positive() {
+        return (None, None);
+    }
+    let min_w = min_size.x.min(work.width()).max(1.0);
+    let min_h = min_size.y.min(work.height()).max(1.0);
+    let target_w = outer.width().clamp(min_w, work.width()).round();
+    let target_h = outer.height().clamp(min_h, work.height()).round();
+    let size_changed =
+        (target_w - outer.width()).abs() > 0.5 || (target_h - outer.height()).abs() > 0.5;
+    let target_x = outer
+        .left()
+        .min(work.right() - target_w)
+        .max(work.left())
+        .round();
+    let target_y = outer
+        .top()
+        .min(work.bottom() - target_h)
+        .max(work.top())
+        .round();
+    let pos_changed = (target_x - outer.left()).abs() > 0.5 || (target_y - outer.top()).abs() > 0.5;
+    (
+        size_changed.then_some(egui::vec2(target_w, target_h)),
+        pos_changed.then_some(egui::pos2(target_x, target_y)),
+    )
+}
+
+/// Keeps an unmaximized window inside its current monitor's usable work area
+/// on startup (for example when the default size exceeds a 768p display).
+pub fn fit_to_monitor(ctx: &egui::Context, frame: &eframe::Frame) {
+    let Some(window) = frame.winit_window() else {
+        return;
+    };
+    if window.fullscreen().is_some() || window.is_maximized() || window.is_minimized() == Some(true)
+    {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let outer_size = window.outer_size();
+    let inner_size = window.inner_size();
+    let ok_work = {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            window
+                .window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Win32(win32) => win_frame::monitor_work_rect(win32.hwnd.get()),
+                    _ => None,
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            None::<egui::Rect>
+        }
+    };
+    let work = ok_work.or_else(|| {
+        let monitor = window.current_monitor()?;
+        let pos = monitor.position();
+        let size = monitor.size();
+        Some(egui::Rect::from_min_size(
+            egui::pos2(pos.x as f32, pos.y as f32),
+            egui::vec2(size.width as f32, size.height as f32),
+        ))
+    });
+    let Some(work) = work else {
+        return;
+    };
+    let pixels_per_point = ctx.input(|input| input.pixels_per_point).max(0.1);
+    let outer = egui::Rect::from_min_size(
+        egui::pos2(pos.x as f32, pos.y as f32),
+        egui::vec2(outer_size.width as f32, outer_size.height as f32),
+    );
+    let chrome_x = (outer_size.width as f32 - inner_size.width as f32).max(0.0);
+    let chrome_y = (outer_size.height as f32 - inner_size.height as f32).max(0.0);
+    let scale = window.scale_factor() as f32;
+    let min_outer = egui::vec2(
+        MAIN_MIN_SIZE[0] * scale + chrome_x,
+        MAIN_MIN_SIZE[1] * scale + chrome_y,
+    );
+    let (new_outer_size, new_pos) = clamped_window_bounds(outer, work, min_outer);
+    if let Some(size) = new_outer_size {
+        let inner_w = (size.x - chrome_x).max(1.0);
+        let inner_h = (size.y - chrome_y).max(1.0);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+            egui::vec2(inner_w, inner_h) / pixels_per_point,
+        ));
+    }
+    if let Some(target_pos) = new_pos {
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+            target_pos / pixels_per_point,
+        ));
+    }
+}
+
+/// Attaches the Win32 borderless-frame fix so custom-titlebar windows keep
+/// their maximized bounds aligned to the monitor work area without `WS_CAPTION`
+/// causing OpenGL drivers to offset the surface downward under the taskbar.
+///
+/// # Safety
+/// `window` must be a live Win32 handle owned by the calling UI thread.
+#[cfg(windows)]
+pub unsafe fn attach_undecorated_frame(window: raw_window_handle::RawWindowHandle) {
+    if let raw_window_handle::RawWindowHandle::Win32(handle) = window {
+        unsafe { win_frame::attach(handle.hwnd.get()) };
+    }
+}
+
+#[cfg(windows)]
+mod win_frame {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::mem;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetPropW, GetWindowLongW,
+        IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, RemovePropW, STYLESTRUCT, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetPropW, SetWindowLongPtrW,
+        SetWindowLongW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+        WM_STYLECHANGING, WNDPROC, WS_CAPTION, WS_THICKFRAME,
+    };
+    use windows_sys::core::{HRESULT, PCWSTR};
+
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    struct Hook {
+        previous: Cell<isize>,
+    }
+
+    fn property() -> PCWSTR {
+        const NAME: &[u16] = &[
+            b'R' as u16,
+            b'e' as u16,
+            b's' as u16,
+            b'o' as u16,
+            b'n' as u16,
+            b'i' as u16,
+            b'x' as u16,
+            b'F' as u16,
+            b'r' as u16,
+            b'a' as u16,
+            b'm' as u16,
+            b'e' as u16,
+            0,
+        ];
+        NAME.as_ptr()
+    }
+
+    pub(super) fn monitor_work_rect(hwnd: isize) -> Option<egui::Rect> {
+        let monitor = unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        let r = info.rcWork;
+        Some(egui::Rect::from_min_max(
+            egui::pos2(r.left as f32, r.top as f32),
+            egui::pos2(r.right as f32, r.bottom as f32),
+        ))
+    }
+
+    unsafe fn monitor_info_from_rect(rect: &RECT) -> Option<MONITORINFO> {
+        let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = unsafe { mem::zeroed() };
+        info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+            Some(info)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn monitor_info_from_window(hwnd: HWND) -> Option<MONITORINFO> {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = unsafe { mem::zeroed() };
+        info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+            Some(info)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn extend_dwm_frame(hwnd: HWND) {
+        const DWMAPI: &[u16] = &[
+            b'd' as u16,
+            b'w' as u16,
+            b'm' as u16,
+            b'a' as u16,
+            b'p' as u16,
+            b'i' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        type DwmExtendFn = unsafe extern "system" fn(HWND, *const Margins) -> HRESULT;
+        let module = unsafe { LoadLibraryW(DWMAPI.as_ptr()) };
+        if module.is_null() {
+            return;
+        }
+        let proc =
+            unsafe { GetProcAddress(module, c"DwmExtendFrameIntoClientArea".as_ptr().cast()) };
+        if let Some(proc) = proc {
+            let extend: DwmExtendFn = unsafe { mem::transmute(proc) };
+            let margins = Margins {
+                cx_left_width: 1,
+                cx_right_width: 1,
+                cy_top_height: 1,
+                cy_bottom_height: 1,
+            };
+            unsafe {
+                let _ = extend(hwnd, &margins);
+            }
+        }
+    }
+
+    pub(super) unsafe fn attach(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = hwnd as HWND;
+        if !unsafe { GetPropW(hwnd, property()) }.is_null() {
+            return;
+        }
+        let hook = Box::into_raw(Box::new(Hook {
+            previous: Cell::new(0),
+        }));
+        if unsafe { SetPropW(hwnd, property(), hook.cast::<c_void>()) } == 0 {
+            drop(unsafe { Box::from_raw(hook) });
+            return;
+        }
+        let ours: WNDPROC = Some(procedure);
+        let previous = unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, mem::transmute::<WNDPROC, isize>(ours))
+        };
+        if previous == 0 {
+            unsafe {
+                RemovePropW(hwnd, property());
+                drop(Box::from_raw(hook));
+            }
+            return;
+        }
+        unsafe { (*hook).previous.set(previous) };
+
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        if (style & WS_THICKFRAME) != 0 {
+            if (style & WS_CAPTION) != 0 {
+                unsafe {
+                    SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION) as i32);
+                }
+            }
+            unsafe { extend_dwm_frame(hwnd) };
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn procedure(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let hook = unsafe { GetPropW(hwnd, property()) }.cast::<Hook>();
+        if hook.is_null() {
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        if message == WM_NCDESTROY {
+            unsafe {
+                RemovePropW(hwnd, property());
+                let hook = Box::from_raw(hook);
+                let previous = hook.previous.get();
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous);
+                return forward(previous, hwnd, message, wparam, lparam);
+            }
+        }
+        let previous = unsafe { (*hook).previous.get() };
+
+        if message == WM_STYLECHANGING && wparam == GWL_STYLE as WPARAM && lparam != 0 {
+            let styles = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+            if (styles.styleNew & WS_THICKFRAME) != 0 {
+                styles.styleNew &= !WS_CAPTION;
+            }
+        }
+
+        if message == WM_NCCALCSIZE {
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            if (style & WS_THICKFRAME) != 0 {
+                if wparam != 0 && lparam != 0 && unsafe { IsZoomed(hwnd) } != 0 {
+                    let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                    if let Some(info) = unsafe { monitor_info_from_rect(&params.rgrc[0]) } {
+                        params.rgrc[0] = info.rcWork;
+                    }
+                }
+                return 0;
+            }
+        }
+
+        if message == WM_GETMINMAXINFO && lparam != 0 {
+            let result = unsafe { forward(previous, hwnd, message, wparam, lparam) };
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            if (style & WS_THICKFRAME) != 0
+                && let Some(info) = unsafe { monitor_info_from_window(hwnd) }
+            {
+                let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                let max_w = (info.rcWork.right - info.rcWork.left).max(1);
+                let max_h = (info.rcWork.bottom - info.rcWork.top).max(1);
+                mmi.ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
+                mmi.ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
+                mmi.ptMaxSize.x = max_w;
+                mmi.ptMaxSize.y = max_h;
+                if mmi.ptMinTrackSize.x > max_w {
+                    mmi.ptMinTrackSize.x = max_w;
+                }
+                if mmi.ptMinTrackSize.y > max_h {
+                    mmi.ptMinTrackSize.y = max_h;
+                }
+            }
+            return result;
+        }
+
+        unsafe { forward(previous, hwnd, message, wparam, lparam) }
+    }
+
+    unsafe fn forward(
+        previous: isize,
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let procedure: WNDPROC = unsafe { mem::transmute(previous) };
+        unsafe { CallWindowProcW(procedure, hwnd, message, wparam, lparam) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +762,36 @@ mod tests {
         for size in [MAIN_MIN_SIZE, [1240.0, 800.0], [1920.0, 1129.0]] {
             assert_eq!(usable_size(Some(size)), Some(size));
         }
+    }
+
+    #[test]
+    fn oversized_unmaximized_window_is_clamped_into_monitor_work_area() {
+        let work = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1366.0, 738.0));
+        let outer = egui::Rect::from_min_size(egui::pos2(63.0, 0.0), egui::vec2(1240.0, 800.0));
+        let (size, pos) =
+            clamped_window_bounds(outer, work, egui::vec2(MAIN_MIN_SIZE[0], MAIN_MIN_SIZE[1]));
+        assert_eq!(size, Some(egui::vec2(1240.0, 738.0)));
+        assert_eq!(pos, None);
+
+        // A window pushed partly under the taskbar shifts back into work area.
+        let shifted = egui::Rect::from_min_size(egui::pos2(63.0, 40.0), egui::vec2(1240.0, 738.0));
+        let (size, pos) = clamped_window_bounds(
+            shifted,
+            work,
+            egui::vec2(MAIN_MIN_SIZE[0], MAIN_MIN_SIZE[1]),
+        );
+        assert_eq!(size, None);
+        assert_eq!(pos, Some(egui::pos2(63.0, 0.0)));
+
+        // A window that already fits inside work area is left untouched.
+        let fitting = egui::Rect::from_min_size(egui::pos2(80.0, 40.0), egui::vec2(1100.0, 680.0));
+        assert_eq!(
+            clamped_window_bounds(
+                fitting,
+                work,
+                egui::vec2(MAIN_MIN_SIZE[0], MAIN_MIN_SIZE[1])
+            ),
+            (None, None)
+        );
     }
 }

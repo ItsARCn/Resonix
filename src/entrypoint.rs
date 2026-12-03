@@ -666,6 +666,8 @@ pub(crate) fn run() -> eframe::Result<()> {
         let options = profile_options(options, window_file.clone());
         #[cfg(windows)]
         let thumbbar_enabled = desktop_surfaces && options.viewport.taskbar != Some(false);
+        #[cfg(windows)]
+        let custom_frame = mini.is_none() && !main_window_decorated(fastframe_titlebar::enabled());
         #[cfg(target_os = "linux")]
         let hide_from_taskbar = options.viewport.taskbar == Some(false);
         // Without the wgpu feature OpenGL is the only renderer, so there is
@@ -723,6 +725,12 @@ pub(crate) fn run() -> eframe::Result<()> {
                 }
             }
             app.attach(&cc.egui_ctx);
+            #[cfg(windows)]
+            if custom_frame && let Ok(handle) = cc.window_handle() {
+                // Keep custom-titlebar frames clear of WS_CAPTION's OpenGL
+                // presentation offset and clamp maximized bounds to rcWork.
+                unsafe { resonix::window::attach_undecorated_frame(handle.as_raw()) };
+            }
             #[cfg(windows)]
             let thumbbar = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1382,6 +1390,9 @@ impl Shell {
         // unplugged since) comes back onto one.
         if !std::mem::replace(&mut self.recovery_checked, true) {
             fastframe_shell::window::recover_offscreen(ctx, frame);
+            if !self.app.settings.winamp_window && !resonix::window::fixed_size() {
+                resonix::window::fit_to_monitor(ctx, frame);
+            }
         }
         self.read_screen_hz(ctx, frame);
         let app = &mut *self.app;
