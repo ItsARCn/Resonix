@@ -27,10 +27,13 @@ use crate::player::{
 use crate::session_reads;
 use crate::settings::ProxyConfig;
 use crate::youtube::models::{
-    artist_from_name, decode_artist_id, encode_artist_id, thumbnail_images, to_playlist_item,
-    to_spotify_playlist, to_spotify_track,
+    YtmAlbum, YtmArtistPage, YtmArtistRef, YtmPlaylist, artist_from_name, decode_artist_id,
+    encode_artist_id, thumbnail_images, to_playlist_item, to_spotify_playlist, to_spotify_track,
 };
-use crate::youtube::{DownloadManager, Extractor, SearchCache, YtTrack, explore};
+use crate::youtube::{
+    DownloadManager, Extractor, InnerTubeClient, SearchCache, YtTrack, explore,
+    import_playlist_from_link,
+};
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -144,7 +147,8 @@ pub enum ApiRequest {
     },
     CreatePlaylist {
         name: String,
-        public: bool,
+        mode: crate::model::CreatePlaylistMode,
+        link: String,
         description: String,
     },
     UploadPlaylistCover {
@@ -1526,6 +1530,22 @@ fn yt_track_from_spotify(track: &Track) -> Option<YtTrack> {
         .id
         .clone()
         .or_else(|| video_id_from_uri(&track.uri).map(str::to_string))?;
+    let artists: Vec<(Option<String>, String)> = track
+        .artists
+        .iter()
+        .filter(|a| !a.name.trim().is_empty())
+        .map(|a| (a.id.clone(), a.name.clone()))
+        .collect();
+    let album_name = track
+        .album
+        .as_ref()
+        .map(|a| a.name.clone())
+        .filter(|s| !s.trim().is_empty());
+    let album_id = track
+        .album
+        .as_ref()
+        .map(|a| a.id.clone())
+        .filter(|s| !s.trim().is_empty());
     Some(YtTrack {
         id: vid,
         title: track.name.clone(),
@@ -1538,7 +1558,170 @@ fn yt_track_from_spotify(track: &Track) -> Option<YtTrack> {
             .unwrap_or_default(),
         duration_secs: f64::from(track.duration_ms) / 1000.0,
         stream_url: None,
+        artists,
+        album_name,
+        album_id,
     })
+}
+
+fn is_ytm_artist_id(id: &str) -> bool {
+    id.starts_with("UC") && decode_artist_id(id).is_none()
+}
+
+fn is_ytm_album_id(id: &str) -> bool {
+    id.starts_with("MPREb_") || id.starts_with("OLAK5uy_")
+}
+
+fn is_ytm_playlist_id(id: &str) -> bool {
+    !id.is_empty() && id.parse::<i64>().is_err()
+}
+
+fn cache_insert_bounded<V>(
+    map: &std::sync::Mutex<HashMap<String, V>>,
+    key: String,
+    value: V,
+    max_entries: usize,
+) {
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= max_entries && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, value);
+}
+
+async fn fetch_artist_cached(
+    id: &str,
+    innertube: &InnerTubeClient,
+    db: &Arc<SearchCache>,
+    artist_cache: &std::sync::Mutex<HashMap<String, YtmArtistPage>>,
+    explore_cache: &std::sync::Mutex<HashMap<String, Vec<YtTrack>>>,
+) -> Result<YtmArtistPage, crate::youtube::error::AppError> {
+    if let Some(page) = artist_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+    {
+        if !page.top_tracks.is_empty() {
+            cache_insert_bounded(
+                explore_cache,
+                format!("artist:{id}"),
+                page.top_tracks.clone(),
+                128,
+            );
+        }
+        return Ok(page);
+    }
+
+    let page = innertube.browse_artist(id).await?;
+    if !page.top_tracks.is_empty() {
+        let db2 = Arc::clone(db);
+        let tracks = page.top_tracks.clone();
+        let _ = tokio::task::spawn_blocking(move || db2.upsert_tracks(&tracks)).await;
+        cache_insert_bounded(
+            explore_cache,
+            format!("artist:{id}"),
+            page.top_tracks.clone(),
+            128,
+        );
+    }
+    cache_insert_bounded(artist_cache, id.to_string(), page.clone(), 64);
+    Ok(page)
+}
+
+async fn fetch_album_cached(
+    id: &str,
+    innertube: &InnerTubeClient,
+    db: &Arc<SearchCache>,
+    album_cache: &std::sync::Mutex<HashMap<String, YtmAlbum>>,
+    explore_cache: &std::sync::Mutex<HashMap<String, Vec<YtTrack>>>,
+) -> Result<YtmAlbum, crate::youtube::error::AppError> {
+    if let Some(album) = album_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+    {
+        if !album.tracks.is_empty() {
+            cache_insert_bounded(
+                explore_cache,
+                format!("album:{id}"),
+                album.tracks.clone(),
+                128,
+            );
+        }
+        return Ok(album);
+    }
+
+    let album = innertube.browse_album(id).await?;
+    if !album.tracks.is_empty() {
+        let db2 = Arc::clone(db);
+        let tracks = album.tracks.clone();
+        let _ = tokio::task::spawn_blocking(move || db2.upsert_tracks(&tracks)).await;
+        cache_insert_bounded(
+            explore_cache,
+            format!("album:{id}"),
+            album.tracks.clone(),
+            128,
+        );
+    }
+    if !album.tracks.is_empty() || !album.name.trim().is_empty() {
+        cache_insert_bounded(album_cache, id.to_string(), album.clone(), 64);
+    }
+    Ok(album)
+}
+
+async fn fetch_playlist_cached(
+    id: &str,
+    innertube: &InnerTubeClient,
+    db: &Arc<SearchCache>,
+    playlist_cache: &std::sync::Mutex<HashMap<String, YtmPlaylist>>,
+    explore_cache: &std::sync::Mutex<HashMap<String, Vec<YtTrack>>>,
+    explore_titles: &std::sync::Mutex<HashMap<String, String>>,
+) -> Result<YtmPlaylist, crate::youtube::error::AppError> {
+    if let Some(pl) = playlist_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+    {
+        return Ok(pl);
+    }
+
+    let pl = innertube.browse_playlist(id).await?;
+    if !pl.tracks.is_empty() {
+        let db2 = Arc::clone(db);
+        let tracks = pl.tracks.clone();
+        let _ = tokio::task::spawn_blocking(move || db2.upsert_tracks(&tracks)).await;
+        cache_insert_bounded(explore_cache, id.to_string(), pl.tracks.clone(), 128);
+        explore_titles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), pl.name.clone());
+    }
+    if !pl.tracks.is_empty() || !pl.name.trim().is_empty() {
+        cache_insert_bounded(playlist_cache, id.to_string(), pl.clone(), 64);
+    }
+    Ok(pl)
+}
+
+fn page_slice<T: Clone>(items: &[T], offset: u32, limit: u32) -> Page<T> {
+    let total = items.len() as u32;
+    let slice: Vec<T> = items
+        .iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .cloned()
+        .collect();
+    let next = (offset as usize + slice.len() < total as usize)
+        .then(|| format!("offset={}", offset + limit));
+    Page {
+        items: slice,
+        total,
+        limit,
+        offset,
+        next,
+    }
 }
 
 fn load_downloads_library(db: &SearchCache) -> Result<crate::model::DownloadsLibrary, String> {
@@ -1694,11 +1877,15 @@ struct Worker {
     waker: Waker,
     db: Arc<SearchCache>,
     extractor: Arc<Extractor>,
+    innertube: Arc<InnerTubeClient>,
     downloads: Arc<DownloadManager>,
     engine: Option<Engine>,
     explore_cache: Arc<std::sync::Mutex<HashMap<String, Vec<YtTrack>>>>,
     explore_titles: Arc<std::sync::Mutex<HashMap<String, String>>>,
     explore_sections: ExploreSections,
+    artist_cache: Arc<std::sync::Mutex<HashMap<String, YtmArtistPage>>>,
+    album_cache: Arc<std::sync::Mutex<HashMap<String, YtmAlbum>>>,
+    playlist_cache: Arc<std::sync::Mutex<HashMap<String, YtmPlaylist>>>,
     discord: crate::discord::DiscordPresence,
     _credentials: CredentialStore,
 }
@@ -1720,6 +1907,7 @@ impl Worker {
             SearchCache::new(&dirs.state).expect("unable to initialize resonix SQLite database"),
         );
         let extractor = Arc::new(Extractor::new(&dirs.state));
+        let innertube = Arc::new(InnerTubeClient::new());
         let downloads = Arc::new(DownloadManager::new(&dirs.state));
         let credentials = CredentialStore::new(dirs.clone());
         Self {
@@ -1733,11 +1921,15 @@ impl Worker {
             waker,
             db,
             extractor,
+            innertube,
             downloads,
             engine: None,
             explore_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             explore_titles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             explore_sections: Arc::new(std::sync::Mutex::new(Vec::new())),
+            artist_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            album_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            playlist_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             discord: crate::discord::DiscordPresence::new(),
             _credentials: credentials,
         }
@@ -2157,27 +2349,36 @@ impl Worker {
                 }
                 Command::Radio { seed, generation } => {
                     let db = Arc::clone(&self.db);
-                    let extractor = Arc::clone(&self.extractor);
+                    let innertube = Arc::clone(&self.innertube);
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::spawn(async move {
-                        let query = if let Some(vid) = video_id_from_uri(&seed) {
-                            if let Ok(Some(t)) = db.get_track_by_id(vid) {
-                                format!("{} {} radio", t.artist, t.title)
-                            } else {
-                                seed.clone()
+                        let vid = video_id_from_uri(&seed).map(str::to_string);
+                        let tracks_res = if let Some(ref vid) = vid {
+                            match innertube.radio(vid).await {
+                                Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+                                _ => {
+                                    let query = if let Ok(Some(t)) = db.get_track_by_id(vid) {
+                                        format!("{} {}", t.artist, t.title)
+                                    } else {
+                                        vid.clone()
+                                    };
+                                    innertube
+                                        .search_songs(&query, 25)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                }
                             }
                         } else {
-                            seed.clone()
+                            innertube
+                                .search_songs(&seed, 25)
+                                .await
+                                .map_err(|e| e.to_string())
                         };
-                        let res = extractor
-                            .search(&query, 25)
-                            .await
-                            .map(|tracks| {
-                                let _ = db.upsert_tracks(&tracks);
-                                tracks.iter().map(to_spotify_track).collect()
-                            })
-                            .map_err(|e| e.to_string());
+                        let res = tracks_res.map(|tracks| {
+                            let _ = db.upsert_tracks(&tracks);
+                            tracks.iter().map(to_spotify_track).collect()
+                        });
                         let _ = events.send(Event::Radio {
                             seed,
                             generation,
@@ -2275,7 +2476,12 @@ impl Worker {
                     let downloads = Arc::clone(&self.downloads);
                     let db = Arc::clone(&self.db);
                     let extractor = Arc::clone(&self.extractor);
+                    let innertube = Arc::clone(&self.innertube);
                     let explore_cache = Arc::clone(&self.explore_cache);
+                    let explore_titles = Arc::clone(&self.explore_titles);
+                    let artist_cache = Arc::clone(&self.artist_cache);
+                    let album_cache = Arc::clone(&self.album_cache);
+                    let playlist_cache = Arc::clone(&self.playlist_cache);
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::spawn(async move {
@@ -2315,48 +2521,117 @@ impl Worker {
                                         r.map_err(|e| e.to_string())
                                     },
                                 )
+                            } else if is_ytm_playlist_id(id) {
+                                fetch_playlist_cached(
+                                    id,
+                                    &innertube,
+                                    &db,
+                                    &playlist_cache,
+                                    &explore_cache,
+                                    &explore_titles,
+                                )
+                                .await
+                                .map(|pl| {
+                                    let thumb = if !pl.thumbnail.is_empty() {
+                                        pl.thumbnail
+                                    } else {
+                                        pl.tracks
+                                            .first()
+                                            .map(|t| t.thumbnail.clone())
+                                            .unwrap_or_default()
+                                    };
+                                    (pl.tracks, thumb)
+                                })
+                                .map_err(|e| e.to_string())
                             } else {
                                 Ok((Vec::new(), String::new()))
                             }
                         } else if let Some(id) = uri.strip_prefix("spotify:album:") {
-                            let vid = id.strip_prefix("yt_").unwrap_or(id).to_string();
-                            let db2 = Arc::clone(&db);
-                            let vid2 = vid.clone();
-                            let existing =
-                                tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid2))
-                                    .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .flatten();
-                            match existing {
-                                Some(t) => {
-                                    let thumb = t.thumbnail.clone();
-                                    Ok((vec![t], thumb))
-                                }
-                                None => match extractor.metadata(&vid).await {
-                                    Ok(t) => {
-                                        let _ = db.upsert_tracks(std::slice::from_ref(&t));
+                            if is_ytm_album_id(id) {
+                                fetch_album_cached(
+                                    id,
+                                    &innertube,
+                                    &db,
+                                    &album_cache,
+                                    &explore_cache,
+                                )
+                                .await
+                                .map(|alb| {
+                                    let thumb = if !alb.thumbnail.is_empty() {
+                                        alb.thumbnail
+                                    } else {
+                                        alb.tracks
+                                            .first()
+                                            .map(|t| t.thumbnail.clone())
+                                            .unwrap_or_default()
+                                    };
+                                    (alb.tracks, thumb)
+                                })
+                                .map_err(|e| e.to_string())
+                            } else {
+                                let vid = id.strip_prefix("yt_").unwrap_or(id).to_string();
+                                let db2 = Arc::clone(&db);
+                                let vid2 = vid.clone();
+                                let existing =
+                                    tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid2))
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .flatten();
+                                match existing {
+                                    Some(t) => {
                                         let thumb = t.thumbnail.clone();
                                         Ok((vec![t], thumb))
                                     }
-                                    Err(e) => Err(e.to_string()),
-                                },
+                                    None => match extractor.metadata(&vid).await {
+                                        Ok(t) => {
+                                            let _ = db.upsert_tracks(std::slice::from_ref(&t));
+                                            let thumb = t.thumbnail.clone();
+                                            Ok((vec![t], thumb))
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    },
+                                }
                             }
                         } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
-                            let name = decode_artist_id(id).unwrap_or_else(|| id.to_string());
-                            extractor
-                                .search_youtube(&name, 20)
+                            if is_ytm_artist_id(id) {
+                                fetch_artist_cached(
+                                    id,
+                                    &innertube,
+                                    &db,
+                                    &artist_cache,
+                                    &explore_cache,
+                                )
                                 .await
-                                .map(|tracks| {
-                                    let _ = db.upsert_tracks(&tracks);
-                                    let list: Vec<YtTrack> = tracks.into_iter().take(20).collect();
-                                    let thumb = list
-                                        .first()
-                                        .map(|t| t.thumbnail.clone())
-                                        .unwrap_or_default();
-                                    (list, thumb)
+                                .map(|page| {
+                                    let thumb = if !page.thumbnail.is_empty() {
+                                        page.thumbnail
+                                    } else {
+                                        page.top_tracks
+                                            .first()
+                                            .map(|t| t.thumbnail.clone())
+                                            .unwrap_or_default()
+                                    };
+                                    (page.top_tracks, thumb)
                                 })
                                 .map_err(|e| e.to_string())
+                            } else {
+                                let name = decode_artist_id(id).unwrap_or_else(|| id.to_string());
+                                innertube
+                                    .search_songs(&name, 20)
+                                    .await
+                                    .map(|tracks| {
+                                        let _ = db.upsert_tracks(&tracks);
+                                        let list: Vec<YtTrack> =
+                                            tracks.into_iter().take(20).collect();
+                                        let thumb = list
+                                            .first()
+                                            .map(|t| t.thumbnail.clone())
+                                            .unwrap_or_default();
+                                        (list, thumb)
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
                         } else if uri.ends_with(":collection") {
                             let db2 = Arc::clone(&db);
                             tokio::task::spawn_blocking(move || {
@@ -2478,12 +2753,16 @@ impl Worker {
     fn handle_api(&self, request: ApiRequest) {
         let db = Arc::clone(&self.db);
         let extractor = Arc::clone(&self.extractor);
+        let innertube = Arc::clone(&self.innertube);
         let events = self.events.clone();
         let waker = self.waker.clone();
         let activity = Arc::clone(&self.activity);
         let explore_cache = Arc::clone(&self.explore_cache);
         let explore_titles = Arc::clone(&self.explore_titles);
         let explore_sections = Arc::clone(&self.explore_sections);
+        let artist_cache = Arc::clone(&self.artist_cache);
+        let album_cache = Arc::clone(&self.album_cache);
+        let playlist_cache = Arc::clone(&self.playlist_cache);
 
         let local_device = Device {
             id: self.engine.as_ref().map(|e| e.device_id().to_string()),
@@ -2624,76 +2903,104 @@ impl Worker {
                     } else {
                         let db_local = Arc::clone(&db);
                         let q_local = trimmed.clone();
-                        let local_tracks = tokio::task::spawn_blocking(move || {
-                            db_local.search_local(&q_local).unwrap_or_default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let res = match extractor.search_youtube(&trimmed, 25).await {
-                            Ok(remote_tracks) => {
-                                let db2 = Arc::clone(&db);
-                                let to_upsert = remote_tracks.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = db2.upsert_tracks(&to_upsert);
-                                })
-                                .await;
+                        let q_lc = trimmed.to_ascii_lowercase();
+                        let (local_res, catalogue_res) = tokio::join!(
+                            tokio::task::spawn_blocking(move || {
+                                let tracks = db_local.search_local(&q_local).unwrap_or_default();
+                                let pls: Vec<Playlist> = db_local
+                                    .list_playlists()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter(|p| p.name.to_ascii_lowercase().contains(&q_lc))
+                                    .map(to_spotify_playlist)
+                                    .collect();
+                                (tracks, pls)
+                            }),
+                            innertube.search_catalogue(&trimmed),
+                        );
+                        let (local_tracks, local_playlists) = local_res.unwrap_or_default();
+                        let res = match catalogue_res {
+                            Ok(catalogue) => {
+                                if !catalogue.tracks.is_empty() {
+                                    let db2 = Arc::clone(&db);
+                                    let to_upsert = catalogue.tracks.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = db2.upsert_tracks(&to_upsert);
+                                    })
+                                    .await;
+                                }
                                 let mut seen = std::collections::HashSet::new();
                                 let mut combined =
-                                    Vec::with_capacity(remote_tracks.len() + local_tracks.len());
-                                for t in remote_tracks.into_iter().chain(local_tracks) {
+                                    Vec::with_capacity(catalogue.tracks.len() + local_tracks.len());
+                                for t in catalogue.tracks.into_iter().chain(local_tracks) {
                                     if seen.insert(t.id.clone()) {
                                         combined.push(t);
                                     }
                                 }
                                 let sp_tracks: Vec<Track> =
                                     combined.iter().map(to_spotify_track).collect();
-                                let mut seen_artists = BTreeMap::<String, Artist>::new();
+
+                                let mut seen_artist_names = std::collections::HashSet::new();
+                                let mut artists: Vec<Artist> = catalogue
+                                    .artists
+                                    .iter()
+                                    .map(|a| {
+                                        seen_artist_names.insert(a.name.trim().to_lowercase());
+                                        a.to_spotify_artist()
+                                    })
+                                    .collect();
                                 for t in &combined {
-                                    let key = encode_artist_id(&t.artist);
-                                    seen_artists.entry(key).or_insert_with(|| {
-                                        artist_from_name(
+                                    let lower = t.artist.trim().to_lowercase();
+                                    if !lower.is_empty()
+                                        && lower != "unknown"
+                                        && seen_artist_names.insert(lower)
+                                    {
+                                        artists.push(artist_from_name(
                                             &t.artist,
                                             (!t.thumbnail.is_empty())
                                                 .then_some(t.thumbnail.as_str()),
-                                        )
-                                    });
+                                        ));
+                                    }
                                 }
-                                let artists: Vec<Artist> = seen_artists.into_values().collect();
+
+                                let albums: Vec<Album> = catalogue
+                                    .albums
+                                    .iter()
+                                    .map(YtmAlbum::to_spotify_album)
+                                    .collect();
+
+                                let mut seen_pl_ids = std::collections::HashSet::new();
+                                let mut playlists = Vec::with_capacity(
+                                    local_playlists.len() + catalogue.playlists.len(),
+                                );
+                                for pl in local_playlists {
+                                    if seen_pl_ids.insert(pl.id.clone()) {
+                                        playlists.push(pl);
+                                    }
+                                }
+                                for pl in &catalogue.playlists {
+                                    if seen_pl_ids.insert(pl.id.clone()) {
+                                        playlists.push(pl.to_spotify_playlist());
+                                    }
+                                }
+
                                 Ok(SearchResults {
-                                    tracks: Some(Page {
-                                        total: sp_tracks.len() as u32,
-                                        limit: 50,
-                                        offset: 0,
-                                        next: None,
-                                        items: sp_tracks,
-                                    }),
-                                    artists: Some(Page {
-                                        total: artists.len() as u32,
-                                        limit: 50,
-                                        offset: 0,
-                                        next: None,
-                                        items: artists,
-                                    }),
-                                    albums: Some(empty_page(0, 50)),
-                                    playlists: Some(empty_page(0, 50)),
+                                    tracks: Some(page_slice(&sp_tracks, 0, 50)),
+                                    artists: Some(page_slice(&artists, 0, 50)),
+                                    albums: Some(page_slice(&albums, 0, 50)),
+                                    playlists: Some(page_slice(&playlists, 0, 50)),
                                     shows: Some(empty_page(0, 50)),
                                     episodes: Some(empty_page(0, 50)),
                                 })
                             }
-                            Err(_e) if !local_tracks.is_empty() => {
+                            Err(_e) if !local_tracks.is_empty() || !local_playlists.is_empty() => {
                                 let sp_tracks: Vec<Track> =
                                     local_tracks.iter().map(to_spotify_track).collect();
                                 Ok(SearchResults {
-                                    tracks: Some(Page {
-                                        total: sp_tracks.len() as u32,
-                                        limit: 50,
-                                        offset: 0,
-                                        next: None,
-                                        items: sp_tracks,
-                                    }),
+                                    tracks: Some(page_slice(&sp_tracks, 0, 50)),
                                     artists: Some(empty_page(0, 50)),
                                     albums: Some(empty_page(0, 50)),
-                                    playlists: Some(empty_page(0, 50)),
+                                    playlists: Some(page_slice(&local_playlists, 0, 50)),
                                     shows: Some(empty_page(0, 50)),
                                     episodes: Some(empty_page(0, 50)),
                                 })
@@ -2711,24 +3018,35 @@ impl Worker {
                 ApiRequest::SearchPlaylists { query, serial } => {
                     let q_lc = query.to_ascii_lowercase();
                     let db2 = Arc::clone(&db);
-                    let res = tokio::task::spawn_blocking(move || db2.list_playlists())
-                        .await
-                        .map_err(|e| ApiError::Network(e.to_string()))
-                        .and_then(|r| r.map_err(|e| ApiError::Network(e.to_string())))
-                        .map(|pls| {
-                            let items: Vec<Playlist> = pls
-                                .iter()
-                                .filter(|p| p.name.to_ascii_lowercase().contains(&q_lc))
-                                .map(to_spotify_playlist)
-                                .collect();
-                            Page {
-                                total: items.len() as u32,
-                                limit: 50,
-                                offset: 0,
-                                next: None,
-                                items,
+                    let (local_res, remote_res) = tokio::join!(
+                        tokio::task::spawn_blocking(move || db2.list_playlists()),
+                        innertube.search_playlists(&query),
+                    );
+                    let mut items = Vec::new();
+                    let mut seen_ids = std::collections::HashSet::new();
+                    if let Ok(Ok(pls)) = local_res {
+                        for p in pls
+                            .iter()
+                            .filter(|p| p.name.to_ascii_lowercase().contains(&q_lc))
+                        {
+                            let sp = to_spotify_playlist(p);
+                            if seen_ids.insert(sp.id.clone()) {
+                                items.push(sp);
                             }
-                        });
+                        }
+                    }
+                    let res = match remote_res {
+                        Ok(ytm_pls) => {
+                            for p in &ytm_pls {
+                                if seen_ids.insert(p.id.clone()) {
+                                    items.push(p.to_spotify_playlist());
+                                }
+                            }
+                            Ok(page_slice(&items, 0, 50))
+                        }
+                        Err(_) if !items.is_empty() => Ok(page_slice(&items, 0, 50)),
+                        Err(e) => Err(ApiError::Network(e.to_string())),
+                    };
                     ApiResponse::SearchPlaylists {
                         query,
                         serial,
@@ -2741,8 +3059,8 @@ impl Worker {
                     query,
                     serial,
                 } => {
-                    let res = extractor
-                        .search_youtube(&query, 10)
+                    let res = innertube
+                        .search_songs(&query, 10)
                         .await
                         .map(|tracks| {
                             let _ = db.upsert_tracks(&tracks);
@@ -2846,6 +3164,23 @@ impl Worker {
                             generation,
                             result: res,
                         }
+                    } else if is_ytm_playlist_id(&id) {
+                        let res = fetch_playlist_cached(
+                            &id,
+                            &innertube,
+                            &db,
+                            &playlist_cache,
+                            &explore_cache,
+                            &explore_titles,
+                        )
+                        .await
+                        .map(|pl| pl.to_spotify_playlist())
+                        .map_err(|e| ApiError::Network(e.to_string()));
+                        ApiResponse::Playlist {
+                            id,
+                            generation,
+                            result: res,
+                        }
                     } else {
                         ApiResponse::Playlist {
                             id,
@@ -2869,26 +3204,13 @@ impl Worker {
                         .get(&id)
                         .cloned();
                     if let Some(tracks) = cached {
-                        let total = tracks.len() as u32;
-                        let items: Vec<PlaylistItem> = tracks
-                            .iter()
-                            .skip(offset as usize)
-                            .take(PLAYLIST_PAGE_SIZE as usize)
-                            .map(to_playlist_item)
-                            .collect();
-                        let next = (offset as usize + items.len() < total as usize)
-                            .then(|| format!("offset={}", offset + PLAYLIST_PAGE_SIZE));
+                        let items: Vec<PlaylistItem> =
+                            tracks.iter().map(to_playlist_item).collect();
                         ApiResponse::PlaylistItems {
                             id,
                             offset,
                             generation,
-                            result: Ok(Page {
-                                items,
-                                total,
-                                limit: PLAYLIST_PAGE_SIZE,
-                                offset,
-                                next,
-                            }),
+                            result: Ok(page_slice(&items, offset, PLAYLIST_PAGE_SIZE)),
                         }
                     } else if let Ok(pid) = id.parse::<i64>() {
                         let db2 = Arc::clone(&db);
@@ -2897,23 +3219,32 @@ impl Worker {
                             .map_err(|e| ApiError::Network(e.to_string()))
                             .and_then(|r| r.map_err(|e| ApiError::Network(e.to_string())))
                             .map(|tracks| {
-                                let total = tracks.len() as u32;
-                                let items: Vec<PlaylistItem> = tracks
-                                    .iter()
-                                    .skip(offset as usize)
-                                    .take(PLAYLIST_PAGE_SIZE as usize)
-                                    .map(to_playlist_item)
-                                    .collect();
-                                let next = (offset as usize + items.len() < total as usize)
-                                    .then(|| format!("offset={}", offset + PLAYLIST_PAGE_SIZE));
-                                Page {
-                                    items,
-                                    total,
-                                    limit: PLAYLIST_PAGE_SIZE,
-                                    offset,
-                                    next,
-                                }
+                                let items: Vec<PlaylistItem> =
+                                    tracks.iter().map(to_playlist_item).collect();
+                                page_slice(&items, offset, PLAYLIST_PAGE_SIZE)
                             });
+                        ApiResponse::PlaylistItems {
+                            id,
+                            offset,
+                            generation,
+                            result: res,
+                        }
+                    } else if is_ytm_playlist_id(&id) {
+                        let res = fetch_playlist_cached(
+                            &id,
+                            &innertube,
+                            &db,
+                            &playlist_cache,
+                            &explore_cache,
+                            &explore_titles,
+                        )
+                        .await
+                        .map(|pl| {
+                            let items: Vec<PlaylistItem> =
+                                pl.tracks.iter().map(to_playlist_item).collect();
+                            page_slice(&items, offset, PLAYLIST_PAGE_SIZE)
+                        })
+                        .map_err(|e| ApiError::Network(e.to_string()));
                         ApiResponse::PlaylistItems {
                             id,
                             offset,
@@ -2938,15 +3269,26 @@ impl Worker {
 
                 ApiRequest::CreatePlaylist {
                     name,
-                    public: _,
+                    mode,
+                    link,
                     description: _,
                 } => {
-                    let db2 = Arc::clone(&db);
-                    let res = tokio::task::spawn_blocking(move || db2.create_playlist(&name, ""))
-                        .await
-                        .map_err(|e| ApiError::Network(e.to_string()))
-                        .and_then(|r| r.map_err(|e| ApiError::Network(e.to_string())))
-                        .map(|pl| to_spotify_playlist(&pl));
+                    let res = match mode {
+                        crate::model::CreatePlaylistMode::Custom => {
+                            let db2 = Arc::clone(&db);
+                            tokio::task::spawn_blocking(move || db2.create_playlist(&name, ""))
+                                .await
+                                .map_err(|e| ApiError::Network(e.to_string()))
+                                .and_then(|r| r.map_err(|e| ApiError::Network(e.to_string())))
+                                .map(|pl| to_spotify_playlist(&pl))
+                        }
+                        crate::model::CreatePlaylistMode::Link => {
+                            import_playlist_from_link(&link, &name, &db, &innertube, &extractor)
+                                .await
+                                .map(|pl| to_spotify_playlist(&pl))
+                                .map_err(|e| ApiError::Network(e.to_string()))
+                        }
+                    };
                     if res.is_ok() {
                         let _ = engine_cmd_target.send(Command::Rootlist);
                     }
@@ -3302,7 +3644,7 @@ impl Worker {
                             .into_iter()
                             .map(|(title, tracks)| crate::youtube::ExploreSection { title, tracks })
                             .collect(),
-                        None => explore::build_explore(&db, &extractor)
+                        None => explore::build_explore(&db, &innertube)
                             .await
                             .unwrap_or_default(),
                     };
@@ -3335,19 +3677,40 @@ impl Worker {
                     seed_artists,
                     generation,
                 } => {
-                    let mut query = "popular indie music".to_string();
-                    if let Some(vid) = seed_tracks.first()
-                        && let Ok(Some(t)) = db.get_track_by_id(vid)
-                    {
-                        query = format!("{} mix", t.artist);
-                    } else if let Some(aid) = seed_artists.first()
-                        && let Some(name) = decode_artist_id(aid)
-                    {
-                        query = name;
-                    }
-                    let res = extractor
-                        .search_youtube(&query, 20)
-                        .await
+                    let tracks_res: Result<Vec<YtTrack>, crate::youtube::error::AppError> =
+                        if let Some(seed_vid) = seed_tracks.first() {
+                            let vid = video_id_from_uri(seed_vid).unwrap_or(seed_vid.as_str());
+                            match innertube.radio(vid).await {
+                                Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+                                _ => {
+                                    let query = if let Ok(Some(t)) = db.get_track_by_id(vid) {
+                                        format!("{} {}", t.artist, t.title)
+                                    } else {
+                                        "popular music".to_string()
+                                    };
+                                    innertube.search_songs(&query, 20).await
+                                }
+                            }
+                        } else if let Some(aid) = seed_artists.first() {
+                            if is_ytm_artist_id(aid) {
+                                fetch_artist_cached(
+                                    aid,
+                                    &innertube,
+                                    &db,
+                                    &artist_cache,
+                                    &explore_cache,
+                                )
+                                .await
+                                .map(|page| page.top_tracks)
+                            } else {
+                                let name = decode_artist_id(aid)
+                                    .unwrap_or_else(|| "popular indie music".to_string());
+                                innertube.search_songs(&name, 20).await
+                            }
+                        } else {
+                            innertube.search_songs("popular hits", 20).await
+                        };
+                    let res = tracks_res
                         .map(|tracks| {
                             let _ = db.upsert_tracks(&tracks);
                             tracks.iter().map(to_spotify_track).collect()
@@ -3375,24 +3738,67 @@ impl Worker {
                 }
 
                 ApiRequest::Artist { id } => {
-                    let name = decode_artist_id(&id).unwrap_or_else(|| id.clone());
-                    let artist = artist_from_name(&name, None);
-                    ApiResponse::Artist {
-                        id,
-                        result: Ok(artist),
-                    }
+                    let res = if is_ytm_artist_id(&id) {
+                        fetch_artist_cached(&id, &innertube, &db, &artist_cache, &explore_cache)
+                            .await
+                            .map(|page| Artist {
+                                id: page.id.clone(),
+                                name: if page.name.is_empty() {
+                                    id.clone()
+                                } else {
+                                    page.name
+                                },
+                                uri: format!("spotify:artist:{}", page.id),
+                                images: thumbnail_images(&page.thumbnail),
+                                ..Artist::default()
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    } else {
+                        let name = decode_artist_id(&id).unwrap_or_else(|| id.clone());
+                        Ok(artist_from_name(&name, None))
+                    };
+                    ApiResponse::Artist { id, result: res }
                 }
 
                 ApiRequest::ArtistTopTracks { id, generation } => {
-                    let name = decode_artist_id(&id).unwrap_or_else(|| id.clone());
-                    let res = extractor
-                        .search_youtube(&name, 20)
+                    let res = if is_ytm_artist_id(&id) {
+                        match fetch_artist_cached(
+                            &id,
+                            &innertube,
+                            &db,
+                            &artist_cache,
+                            &explore_cache,
+                        )
                         .await
-                        .map(|tracks| {
-                            let _ = db.upsert_tracks(&tracks);
-                            tracks.iter().take(20).map(to_spotify_track).collect()
-                        })
-                        .map_err(|e| ApiError::Network(e.to_string()));
+                        {
+                            Ok(page) if !page.top_tracks.is_empty() => Ok(page
+                                .top_tracks
+                                .iter()
+                                .take(20)
+                                .map(to_spotify_track)
+                                .collect()),
+                            Ok(page) if !page.name.trim().is_empty() => innertube
+                                .search_songs(&page.name, 20)
+                                .await
+                                .map(|tracks| {
+                                    let _ = db.upsert_tracks(&tracks);
+                                    tracks.iter().take(20).map(to_spotify_track).collect()
+                                })
+                                .map_err(|e| ApiError::Network(e.to_string())),
+                            Ok(_) => Ok(Vec::new()),
+                            Err(e) => Err(ApiError::Network(e.to_string())),
+                        }
+                    } else {
+                        let name = decode_artist_id(&id).unwrap_or_else(|| id.clone());
+                        innertube
+                            .search_songs(&name, 20)
+                            .await
+                            .map(|tracks| {
+                                let _ = db.upsert_tracks(&tracks);
+                                tracks.iter().take(20).map(to_spotify_track).collect()
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    };
                     ApiResponse::ArtistTopTracks {
                         id,
                         generation,
@@ -3400,34 +3806,91 @@ impl Worker {
                     }
                 }
 
-                ApiRequest::ArtistAlbums { id, groups, offset } => ApiResponse::ArtistAlbums {
-                    id,
-                    groups,
-                    offset,
-                    result: Ok(empty_page(offset, 50)),
-                },
+                ApiRequest::ArtistAlbums { id, groups, offset } => {
+                    let res = if is_ytm_artist_id(&id) {
+                        fetch_artist_cached(&id, &innertube, &db, &artist_cache, &explore_cache)
+                            .await
+                            .map(|page| {
+                                let want_all = groups.is_empty();
+                                let want_albums = want_all || groups.contains("album");
+                                let want_singles = want_all || groups.contains("single");
+                                let mut combined = Vec::new();
+                                let mut seen = std::collections::HashSet::new();
+                                if want_albums {
+                                    for a in &page.albums {
+                                        if seen.insert(a.id.clone()) {
+                                            combined.push(a.to_spotify_album());
+                                        }
+                                    }
+                                }
+                                if want_singles {
+                                    for a in &page.singles {
+                                        if seen.insert(a.id.clone()) {
+                                            combined.push(a.to_spotify_album());
+                                        }
+                                    }
+                                }
+                                page_slice(&combined, offset, 50)
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    } else {
+                        Ok(empty_page(offset, 50))
+                    };
+                    ApiResponse::ArtistAlbums {
+                        id,
+                        groups,
+                        offset,
+                        result: res,
+                    }
+                }
 
-                ApiRequest::RelatedArtists { id } => ApiResponse::RelatedArtists {
-                    id,
-                    result: Ok(Vec::new()),
-                },
+                ApiRequest::RelatedArtists { id } => {
+                    let res = if is_ytm_artist_id(&id) {
+                        fetch_artist_cached(&id, &innertube, &db, &artist_cache, &explore_cache)
+                            .await
+                            .map(|page| {
+                                page.related
+                                    .iter()
+                                    .map(YtmArtistRef::to_spotify_artist)
+                                    .collect()
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    ApiResponse::RelatedArtists { id, result: res }
+                }
 
                 ApiRequest::Album { id } => {
-                    let vid = id.strip_prefix("yt_").unwrap_or(&id).to_string();
-                    let db2 = Arc::clone(&db);
-                    let res = tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid))
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .flatten()
-                        .and_then(|t| to_spotify_track(&t).album);
-                    ApiResponse::Album {
-                        id,
-                        result: res.ok_or_else(|| ApiError::Status {
-                            status: 404,
-                            message: "Track info not found".into(),
-                        }),
-                    }
+                    let res = if is_ytm_album_id(&id) {
+                        fetch_album_cached(&id, &innertube, &db, &album_cache, &explore_cache)
+                            .await
+                            .map(|alb| alb.to_spotify_album())
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    } else {
+                        let vid = id.strip_prefix("yt_").unwrap_or(&id).to_string();
+                        let db2 = Arc::clone(&db);
+                        let vid2 = vid.clone();
+                        let cached =
+                            tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid2))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten();
+                        let track = match cached {
+                            Some(t) => Some(t),
+                            None => extractor.metadata(&vid).await.ok().inspect(|t| {
+                                let _ = db.upsert_tracks(std::slice::from_ref(t));
+                            }),
+                        };
+                        track
+                            .and_then(|t| to_spotify_track(&t).album)
+                            .ok_or_else(|| ApiError::Status {
+                                status: 404,
+                                message: "Album info not found".into(),
+                            })
+                    };
+                    ApiResponse::Album { id, result: res }
                 }
 
                 ApiRequest::AlbumTracks {
@@ -3435,43 +3898,81 @@ impl Worker {
                     offset,
                     generation,
                 } => {
-                    let vid = id.strip_prefix("yt_").unwrap_or(&id).to_string();
-                    let db2 = Arc::clone(&db);
-                    let items = if offset == 0 {
-                        tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid))
+                    let res = if is_ytm_album_id(&id) {
+                        fetch_album_cached(&id, &innertube, &db, &album_cache, &explore_cache)
                             .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .flatten()
-                            .map(|t| vec![to_spotify_track(&t)])
-                            .unwrap_or_default()
+                            .map(|alb| {
+                                let items: Vec<Track> = alb
+                                    .to_spotify_album()
+                                    .tracks
+                                    .map(|p| p.items)
+                                    .unwrap_or_default();
+                                page_slice(&items, offset, 50)
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
                     } else {
-                        Vec::new()
+                        let vid = id.strip_prefix("yt_").unwrap_or(&id).to_string();
+                        let db2 = Arc::clone(&db);
+                        let items = if offset == 0 {
+                            tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten()
+                                .map(|t| vec![to_spotify_track(&t)])
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(page_slice(&items, 0, 50))
                     };
-                    let total = items.len() as u32;
                     ApiResponse::AlbumTracks {
                         id,
                         offset,
                         generation,
-                        result: Ok(Page {
-                            total,
-                            limit: 50,
-                            offset,
-                            next: None,
-                            items,
-                        }),
+                        result: res,
                     }
                 }
 
                 ApiRequest::AlbumQueueTracks {
-                    id: _,
+                    id,
                     offset,
                     request,
-                } => ApiResponse::AlbumQueueTracks {
-                    offset,
-                    request,
-                    result: Ok(empty_page(offset, 50)),
-                },
+                } => {
+                    let res = if is_ytm_album_id(&id) {
+                        fetch_album_cached(&id, &innertube, &db, &album_cache, &explore_cache)
+                            .await
+                            .map(|alb| {
+                                let items: Vec<Track> = alb
+                                    .to_spotify_album()
+                                    .tracks
+                                    .map(|p| p.items)
+                                    .unwrap_or_default();
+                                page_slice(&items, offset, 50)
+                            })
+                            .map_err(|e| ApiError::Network(e.to_string()))
+                    } else {
+                        let vid = id.strip_prefix("yt_").unwrap_or(&id).to_string();
+                        let db2 = Arc::clone(&db);
+                        let items = if offset == 0 {
+                            tokio::task::spawn_blocking(move || db2.get_track_by_id(&vid))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten()
+                                .map(|t| vec![to_spotify_track(&t)])
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(page_slice(&items, 0, 50))
+                    };
+                    ApiResponse::AlbumQueueTracks {
+                        offset,
+                        request,
+                        result: res,
+                    }
+                }
 
                 ApiRequest::Show { id } => ApiResponse::Show {
                     id,
@@ -3500,15 +4001,58 @@ impl Worker {
                     result: Ok(Vec::new()),
                 },
 
-                ApiRequest::NewReleases { generation } => ApiResponse::NewReleases {
-                    generation,
-                    result: Ok(Vec::new()),
-                },
+                ApiRequest::NewReleases { generation } => {
+                    let res = innertube
+                        .browse_new_releases()
+                        .await
+                        .map(|albums| albums.iter().map(YtmAlbum::to_spotify_album).collect())
+                        .map_err(|e| ApiError::Network(e.to_string()));
+                    ApiResponse::NewReleases {
+                        generation,
+                        result: res,
+                    }
+                }
 
-                ApiRequest::NewReleaseTracks { generation, .. } => ApiResponse::NewReleaseTracks {
-                    generation,
-                    result: Ok(Vec::new()),
-                },
+                ApiRequest::NewReleaseTracks { albums, generation } => {
+                    let album_ids: Vec<String> = albums
+                        .into_iter()
+                        .filter(|a| is_ytm_album_id(&a.id))
+                        .take(6)
+                        .map(|a| a.id)
+                        .collect();
+                    let fetched =
+                        futures_util::future::join_all(album_ids.iter().map(|id| async {
+                            fetch_album_cached(id, &innertube, &db, &album_cache, &explore_cache)
+                                .await
+                        }))
+                        .await;
+                    let mut tracks = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for alb in fetched.into_iter().flatten() {
+                        for t in alb
+                            .to_spotify_album()
+                            .tracks
+                            .map(|p| p.items)
+                            .unwrap_or_default()
+                        {
+                            if let Some(id) = t.id.as_deref()
+                                && seen.insert(id.to_string())
+                            {
+                                tracks.push(t);
+                            }
+                            if tracks.len() >= 30 {
+                                break;
+                            }
+                        }
+                        if tracks.len() >= 30 {
+                            break;
+                        }
+                    }
+                    ApiResponse::NewReleaseTracks {
+                        generation,
+                        result: Ok(tracks),
+                    }
+                }
 
                 ApiRequest::HiddenSongs { generation } => ApiResponse::HiddenSongs {
                     generation,

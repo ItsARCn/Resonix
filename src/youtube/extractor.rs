@@ -140,6 +140,7 @@ impl Extractor {
             thumbnail: best_thumbnail(&v),
             duration_secs: v["duration"].as_f64().unwrap_or(0.0),
             stream_url: None,
+            ..YtTrack::default()
         })
     }
 
@@ -251,6 +252,7 @@ impl Extractor {
                         thumbnail: thumb,
                         duration_secs: v["duration"].as_f64().unwrap_or(0.0),
                         stream_url: None,
+                        ..YtTrack::default()
                     });
                 }
             }
@@ -288,6 +290,7 @@ fn parse_flat_tracks(stdout: &str) -> Vec<YtTrack> {
                 thumbnail: best_thumbnail(&v),
                 duration_secs: v["duration"].as_f64().unwrap_or(0.0),
                 stream_url: None,
+                ..YtTrack::default()
             })
         })
         .collect()

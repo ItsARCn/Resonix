@@ -147,7 +147,8 @@ fn show_library_page(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
                     name: String::new(),
-                    public: true,
+                    mode: crate::model::CreatePlaylistMode::Custom,
+                    link: String::new(),
                     add_uris: Vec::new(),
                 }));
             }

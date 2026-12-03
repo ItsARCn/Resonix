@@ -39,11 +39,14 @@ impl SearchCache {
              PRAGMA foreign_keys = ON;
 
              CREATE TABLE IF NOT EXISTS tracks (
-                 id        TEXT PRIMARY KEY,
-                 title     TEXT NOT NULL,
-                 artist    TEXT NOT NULL,
-                 thumbnail TEXT NOT NULL DEFAULT '',
-                 duration  REAL NOT NULL DEFAULT 0
+                 id         TEXT PRIMARY KEY,
+                 title      TEXT NOT NULL,
+                 artist     TEXT NOT NULL,
+                 thumbnail  TEXT NOT NULL DEFAULT '',
+                 duration   REAL NOT NULL DEFAULT 0,
+                 artist_id  TEXT NOT NULL DEFAULT '',
+                 album_name TEXT NOT NULL DEFAULT '',
+                 album_id   TEXT NOT NULL DEFAULT ''
              );
 
              CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
@@ -138,6 +141,13 @@ impl SearchCache {
             "ALTER TABLE downloads ADD COLUMN standalone INTEGER NOT NULL DEFAULT 1",
             [],
         );
+        for col in [
+            "ALTER TABLE tracks ADD COLUMN artist_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracks ADD COLUMN album_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracks ADD COLUMN album_id TEXT NOT NULL DEFAULT ''",
+        ] {
+            let _ = conn.execute(col, []);
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -150,21 +160,34 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO tracks (id, title, artist, thumbnail, duration)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO tracks (id, title, artist, thumbnail, duration, artist_id, album_name, album_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  title = excluded.title,
                  artist = excluded.artist,
                  thumbnail = CASE WHEN excluded.thumbnail <> '' THEN excluded.thumbnail ELSE tracks.thumbnail END,
-                 duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END",
+                 duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                 artist_id = CASE WHEN excluded.artist_id <> '' THEN excluded.artist_id ELSE tracks.artist_id END,
+                 album_name = CASE WHEN excluded.album_name <> '' THEN excluded.album_name ELSE tracks.album_name END,
+                 album_id = CASE WHEN excluded.album_id <> '' THEN excluded.album_id ELSE tracks.album_id END",
         )?;
         for t in tracks {
+            let artist_id = t
+                .resolved_artists()
+                .into_iter()
+                .find_map(|a| a.id)
+                .unwrap_or_default();
+            let album_name = t.album_name.as_deref().unwrap_or("");
+            let album_id = t.album_id.as_deref().unwrap_or("");
             stmt.execute(params![
                 t.id,
                 t.title,
                 t.artist,
                 t.thumbnail,
-                t.duration_secs
+                t.duration_secs,
+                artist_id,
+                album_name,
+                album_id,
             ])?;
         }
         Ok(())
@@ -176,20 +199,9 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT id, title, artist, thumbnail, duration FROM tracks WHERE id = ?1",
+            "SELECT id, title, artist, thumbnail, duration, artist_id, album_name, album_id FROM tracks WHERE id = ?1",
         )?;
-        let track = stmt
-            .query_row(params![id], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })
-            .ok();
+        let track = stmt.query_row(params![id], row_to_track).ok();
         Ok(track)
     }
 
@@ -205,20 +217,11 @@ impl SearchCache {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, title, artist, thumbnail, duration FROM tracks WHERE id IN ({placeholders})"
+            "SELECT id, title, artist, thumbnail, duration, artist_id, album_name, album_id FROM tracks WHERE id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<YtTrack> = stmt
-            .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(rusqlite::params_from_iter(ids.iter()), row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
 
@@ -242,7 +245,7 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id
              FROM tracks_fts f
              JOIN tracks t ON t.rowid = f.rowid
              WHERE tracks_fts MATCH ?1
@@ -251,16 +254,7 @@ impl SearchCache {
         )?;
 
         let tracks = stmt
-            .query_map(params![fts_query], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![fts_query], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
 
@@ -273,22 +267,35 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT id, title, artist, thumbnail, duration
+            "SELECT id, title, artist, thumbnail, duration, artist_id, album_name, album_id
              FROM tracks
              WHERE lower(artist) = lower(?1)
              LIMIT ?2",
         )?;
         let tracks = stmt
-            .query_map(params![artist, limit as i64], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![artist, limit as i64], row_to_track)?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(tracks)
+    }
+
+    pub fn tracks_by_artist_id(
+        &self,
+        artist_id: &str,
+        limit: usize,
+    ) -> Result<Vec<YtTrack>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, title, artist, thumbnail, duration, artist_id, album_name, album_id
+             FROM tracks
+             WHERE artist_id = ?1
+             LIMIT ?2",
+        )?;
+        let tracks = stmt
+            .query_map(params![artist_id, limit as i64], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(tracks)
@@ -408,6 +415,53 @@ impl SearchCache {
         Ok(())
     }
 
+    pub fn add_tracks_to_playlist(
+        &self,
+        playlist_id: i64,
+        track_ids: &[String],
+    ) -> Result<(), AppError> {
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            )?;
+            for track_id in track_ids {
+                let inserted = stmt.execute(params![playlist_id, track_id, pos])?;
+                if inserted > 0 {
+                    pos += 1;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE playlists
+             SET thumbnail = COALESCE(
+                 (SELECT t.thumbnail
+                  FROM playlist_tracks pt
+                  JOIN tracks t ON t.id = pt.track_id
+                  WHERE pt.playlist_id = ?1 AND t.thumbnail <> ''
+                  ORDER BY pt.position
+                  LIMIT 1),
+                 ''
+             )
+             WHERE id = ?1 AND thumbnail = ''",
+            params![playlist_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn remove_from_playlist(&self, playlist_id: i64, track_id: &str) -> Result<(), AppError> {
         let conn = self
             .conn
@@ -446,23 +500,14 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id
              FROM playlist_tracks pt
              JOIN tracks t ON t.id = pt.track_id
              WHERE pt.playlist_id = ?1
              ORDER BY pt.position",
         )?;
         let tracks = stmt
-            .query_map(params![playlist_id], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![playlist_id], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(tracks)
@@ -528,23 +573,14 @@ impl SearchCache {
             .unwrap_or(0)
             .max(0) as u32;
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id
              FROM liked_tracks l
              JOIN tracks t ON t.id = l.track_id
              ORDER BY l.added DESC
              LIMIT ?1 OFFSET ?2",
         )?;
         let tracks = stmt
-            .query_map(params![limit as i64, offset as i64], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![limit as i64, offset as i64], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
         Ok((tracks, total))
@@ -570,23 +606,14 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id
              FROM listen_history h
              JOIN tracks t ON t.id = h.track_id
              GROUP BY t.id
              ORDER BY MAX(h.played) DESC LIMIT ?1",
         )?;
         let tracks = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![limit as i64], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(tracks)
@@ -598,7 +625,7 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id
              FROM listen_history h
              JOIN tracks t ON t.id = h.track_id
              GROUP BY t.id
@@ -606,16 +633,7 @@ impl SearchCache {
              LIMIT ?1",
         )?;
         let tracks = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok(YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                })
-            })?
+            .query_map(params![limit as i64], row_to_track)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(tracks)
@@ -965,23 +983,16 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, d.path, d.size
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id, d.path, d.size
              FROM downloads d
              JOIN tracks t ON t.id = d.track_id
              ORDER BY d.downloaded DESC",
         )?;
         let rows = stmt
             .query_map([], |row| {
-                let track = YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                };
-                let path: String = row.get(5)?;
-                let size: i64 = row.get(6)?;
+                let track = row_to_track(row)?;
+                let path: String = row.get(8)?;
+                let size: i64 = row.get(9)?;
                 Ok((track, path, u64::try_from(size).unwrap_or(0)))
             })?
             .filter_map(|r| r.ok())
@@ -995,7 +1006,7 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, d.path, d.size
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id, d.path, d.size
              FROM downloads d
              JOIN tracks t ON t.id = d.track_id
              WHERE d.standalone != 0
@@ -1003,16 +1014,9 @@ impl SearchCache {
         )?;
         let rows = stmt
             .query_map([], |row| {
-                let track = YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                };
-                let path: String = row.get(5)?;
-                let size: i64 = row.get(6)?;
+                let track = row_to_track(row)?;
+                let path: String = row.get(8)?;
+                let size: i64 = row.get(9)?;
                 Ok((track, path, u64::try_from(size).unwrap_or(0)))
             })?
             .filter_map(|r| r.ok())
@@ -1046,7 +1050,7 @@ impl SearchCache {
             .filter_map(|r| r.ok())
             .collect();
         let mut track_stmt = conn.prepare_cached(
-            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, d.path, d.size
+            "SELECT t.id, t.title, t.artist, t.thumbnail, t.duration, t.artist_id, t.album_name, t.album_id, d.path, d.size
              FROM download_collection_tracks ct
              JOIN tracks t ON t.id = ct.track_id
              LEFT JOIN downloads d ON d.track_id = t.id
@@ -1058,16 +1062,9 @@ impl SearchCache {
             let mut total_tracks = 0usize;
             let mut downloaded = Vec::new();
             let rows = track_stmt.query_map(params![&uri], |row| {
-                let track = YtTrack {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    artist: row.get(2)?,
-                    thumbnail: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    stream_url: None,
-                };
-                let path: Option<String> = row.get(5)?;
-                let size: Option<i64> = row.get(6)?;
+                let track = row_to_track(row)?;
+                let path: Option<String> = row.get(8)?;
+                let size: Option<i64> = row.get(9)?;
                 Ok((track, path, size))
             })?;
             for row in rows.flatten() {
@@ -1138,6 +1135,29 @@ impl SearchCache {
     }
 }
 
+fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<YtTrack> {
+    let artist: String = row.get(2)?;
+    let artist_id: String = row.get(5)?;
+    let album_name: String = row.get(6)?;
+    let album_id: String = row.get(7)?;
+    let artists = if artist_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![(Some(artist_id), artist.clone())]
+    };
+    Ok(YtTrack {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        artist,
+        thumbnail: row.get(3)?,
+        duration_secs: row.get(4)?,
+        stream_url: None,
+        artists,
+        album_name: (!album_name.is_empty()).then_some(album_name),
+        album_id: (!album_id.is_empty()).then_some(album_id),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,6 +1179,7 @@ mod tests {
             thumbnail: String::new(),
             duration_secs: 210.0,
             stream_url: None,
+            ..YtTrack::default()
         }
     }
 
@@ -1223,5 +1244,62 @@ mod tests {
             db.list_all_downloaded_ids().unwrap(),
             vec!["solo".to_string()]
         );
+    }
+
+    #[test]
+    fn migrates_legacy_tracks_table_and_preserves_metadata() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("resonix_legacy_test_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("resonix.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tracks (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     artist TEXT NOT NULL,
+                     thumbnail TEXT NOT NULL DEFAULT '',
+                     duration REAL NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO tracks (id, title, artist, thumbnail, duration)
+                 VALUES ('legacy1', 'Old Song', 'Old Artist', '', 180.0);",
+            )
+            .unwrap();
+        }
+
+        let db = SearchCache::new(&dir).unwrap();
+        let loaded = db.get_track_by_id("legacy1").unwrap().unwrap();
+        assert_eq!(loaded.title, "Old Song");
+        assert!(loaded.artists.is_empty());
+        assert!(loaded.album_id.is_none());
+
+        let enriched = YtTrack {
+            id: "rich1".into(),
+            title: "Rich Song".into(),
+            artist: "Rich Artist".into(),
+            thumbnail: String::new(),
+            duration_secs: 200.0,
+            stream_url: None,
+            artists: vec![(
+                Some("UC1234567890123456789012".into()),
+                "Rich Artist".into(),
+            )],
+            album_name: Some("Rich Album".into()),
+            album_id: Some("MPREb_rich".into()),
+        };
+        db.upsert_tracks(&[enriched]).unwrap();
+
+        let by_artist_id = db
+            .tracks_by_artist_id("UC1234567890123456789012", 10)
+            .unwrap();
+        assert_eq!(by_artist_id.len(), 1);
+        assert_eq!(by_artist_id[0].album_id.as_deref(), Some("MPREb_rich"));
+        assert_eq!(by_artist_id[0].album_name.as_deref(), Some("Rich Album"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

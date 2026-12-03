@@ -1073,6 +1073,13 @@ pub struct DragEntry {
     pub image: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CreatePlaylistMode {
+    #[default]
+    Custom,
+    Link,
+}
+
 #[derive(Clone, Debug)]
 pub enum Dialog {
     /// A page's header cover, enlarged. Clicking anywhere or Esc closes it.
@@ -1085,7 +1092,8 @@ pub enum Dialog {
     },
     CreatePlaylist {
         name: String,
-        public: bool,
+        mode: CreatePlaylistMode,
+        link: String,
         add_uris: Vec<String>,
     },
     EditPlaylist {
@@ -1323,7 +1331,8 @@ pub enum Action {
     CloseDialog,
     CreatePlaylist {
         name: String,
-        public: bool,
+        mode: CreatePlaylistMode,
+        link: String,
         add_uris: Vec<String>,
     },
     ChoosePlaylistCover(String),

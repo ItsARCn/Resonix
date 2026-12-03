@@ -348,7 +348,8 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
     let busy = app.playlist_busy;
     let Some(Dialog::CreatePlaylist {
         name,
-        public,
+        mode,
+        link,
         add_uris,
     }) = &mut app.dialog
     else {
@@ -367,25 +368,48 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
         theme::medium(13.0),
         palette.secondary,
     );
-    let field = text_field(
+    let name_hint = if *mode == crate::model::CreatePlaylistMode::Link {
+        "Optional (keep name from link)".to_string()
+    } else {
+        gettext(locale, "My playlist").into_owned()
+    };
+    let name_field = text_field(
         ui,
         &palette,
         locale,
         "playlist-name",
         name,
-        &gettext(locale, "My playlist"),
-        true,
+        &name_hint,
+        *mode == crate::model::CreatePlaylistMode::Custom,
     );
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        super::widgets::switch(ui, &palette, &gettext(locale, "Public playlist"), public);
-        theme::text(
-            ui,
-            gettext(locale, "Public playlist"),
-            theme::regular(14.0),
-            palette.text,
-        );
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (option, label) in [
+            (crate::model::CreatePlaylistMode::Custom, "Custom"),
+            (crate::model::CreatePlaylistMode::Link, "Link"),
+        ] {
+            if theme::soft_button(ui, &palette, None, label, *mode == option).clicked() {
+                *mode = option;
+            }
+        }
     });
+    let mut link_submitted = false;
+    if *mode == crate::model::CreatePlaylistMode::Link {
+        ui.add_space(10.0);
+        theme::text(ui, "Link", theme::medium(13.0), palette.secondary);
+        let link_field = text_field(
+            ui,
+            &palette,
+            locale,
+            "playlist-link",
+            link,
+            "YouTube, YouTube Music, or Spotify playlist URL",
+            true,
+        );
+        link_submitted =
+            link_field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    }
     if !add_uris.is_empty() {
         ui.add_space(6.0);
         let count = add_uris.len();
@@ -403,22 +427,29 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
             palette.secondary,
         );
     }
-    ui.add_space(20.0);
-    let submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    ui.add_space(18.0);
+    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let submit = link_submitted || (name_field.lost_focus() && enter);
     let name_value = name.trim().to_string();
-    let public_value = *public;
+    let mode_value = *mode;
+    let link_value = link.trim().to_string();
     let uris = add_uris.clone();
+    let can_create = match mode_value {
+        crate::model::CreatePlaylistMode::Custom => !name_value.is_empty(),
+        crate::model::CreatePlaylistMode::Link => !link_value.is_empty(),
+    };
     buttons(ui, |ui| {
         if busy {
             theme::spinner(ui, 18.0, palette.accent);
         } else {
-            let create = theme::pill_button(ui, &palette, &gettext(locale, "Create"), true)
+            let create = theme::pill_button(ui, &palette, &gettext(locale, "Create"), can_create)
                 .clicked()
                 || submit;
-            if create && !name_value.is_empty() {
+            if create && can_create {
                 app.actions.push(Action::CreatePlaylist {
                     name: name_value.clone(),
-                    public: public_value,
+                    mode: mode_value,
+                    link: link_value.clone(),
                     add_uris: uris.clone(),
                 });
             }

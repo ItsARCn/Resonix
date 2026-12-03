@@ -7808,7 +7808,8 @@ impl App {
         let name = self.queue_playlist_name();
         self.actions.push(Action::CreatePlaylist {
             name,
-            public: false,
+            mode: CreatePlaylistMode::Custom,
+            link: String::new(),
             add_uris: uris,
         });
     }
@@ -13489,18 +13490,21 @@ impl App {
             }
             Action::CreatePlaylist {
                 name,
-                public,
+                mode,
+                link,
                 add_uris,
             } => {
                 self.playlist_busy = true;
                 self.dialog = Some(Dialog::CreatePlaylist {
                     name: name.clone(),
-                    public,
+                    mode,
+                    link: link.clone(),
                     add_uris,
                 });
                 self.backend.api(ApiRequest::CreatePlaylist {
                     name,
-                    public,
+                    mode,
+                    link,
                     description: String::new(),
                 });
             }
@@ -27134,8 +27138,9 @@ mod tests {
         match &app.dialog {
             Some(Dialog::CreatePlaylist {
                 name,
-                public: false,
+                mode: CreatePlaylistMode::Custom,
                 add_uris,
+                ..
             }) => {
                 assert_eq!(name, "Song 3JA9Jsuxr4xgHXEawAdCp4 Radio");
                 assert_eq!(add_uris, &expected);
@@ -27410,7 +27415,7 @@ mod tests {
         assert!(
             app.actions.iter().any(|action| matches!(
                 action,
-                Action::CreatePlaylist { name, public: false, add_uris }
+                Action::CreatePlaylist { name, mode: CreatePlaylistMode::Custom, add_uris, .. }
                     if name == "Wish You Were Here Radio"
                         && add_uris == &["spotify:track:b".to_string(), "spotify:track:a".into()]
             )),
@@ -30621,8 +30626,8 @@ mod tests {
                 .commands
                 .contains(&egui::OutputCommand::CopyText(
                     [
-                        "https://www.youtube.com/watch?v=aaa",
-                        "https://www.youtube.com/watch?v=bbb"
+                        "https://music.youtube.com/watch?v=aaa",
+                        "https://music.youtube.com/watch?v=bbb"
                     ]
                     .join(if cfg!(windows) { "\r\n" } else { "\n" })
                 ))
@@ -31456,7 +31461,8 @@ mod tests {
             .clone();
         app.dialog = Some(Dialog::CreatePlaylist {
             name: "Road trip".into(),
-            public: false,
+            mode: CreatePlaylistMode::Custom,
+            link: String::new(),
             add_uris: vec!["spotify:track:new".into()],
         });
 

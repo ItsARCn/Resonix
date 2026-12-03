@@ -1175,7 +1175,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             {
                 app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
                     name: String::new(),
-                    public: false,
+                    mode: crate::model::CreatePlaylistMode::Custom,
+                    link: String::new(),
                     add_uris: Vec::new(),
                 }));
             }

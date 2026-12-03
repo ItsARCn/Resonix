@@ -209,24 +209,36 @@ pub fn open_spotify_url(uri: &str) -> Option<String> {
     Some(format!("https://open.spotify.com/{kind}/{id}"))
 }
 
-/// Web URL on YouTube for a Resonix URI when one maps cleanly to a YouTube
-/// video, playlist, or artist search. Local-only collections return `None`.
+/// Web URL on YouTube Music for a Resonix URI when one maps cleanly to a
+/// song, album, artist, or playlist. Local-only collections return `None`.
 pub fn open_youtube_url(uri: &str) -> Option<String> {
     let kind = uri_kind(uri)?;
     let id = uri_id(uri)?;
     match kind {
-        "track" => Some(format!("https://www.youtube.com/watch?v={id}")),
+        "track" => Some(format!("https://music.youtube.com/watch?v={id}")),
         "album" => {
-            let vid = id.strip_prefix("yt_")?;
-            Some(format!("https://www.youtube.com/watch?v={vid}"))
+            if let Some(vid) = id.strip_prefix("yt_") {
+                Some(format!("https://music.youtube.com/watch?v={vid}"))
+            } else if id.starts_with("OLAK5uy_") {
+                Some(format!("https://music.youtube.com/playlist?list={id}"))
+            } else if !id.is_empty() {
+                Some(format!("https://music.youtube.com/browse/{id}"))
+            } else {
+                None
+            }
         }
         "artist" => {
-            let name = crate::youtube::models::decode_artist_id(id)?;
-            let encoded =
-                percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
-            Some(format!(
-                "https://www.youtube.com/results?search_query={encoded}"
-            ))
+            if let Some(name) = crate::youtube::models::decode_artist_id(id) {
+                let encoded = percent_encoding::utf8_percent_encode(
+                    &name,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                Some(format!("https://music.youtube.com/search?q={encoded}"))
+            } else if id.starts_with("UC") && id.len() > 2 {
+                Some(format!("https://music.youtube.com/channel/{id}"))
+            } else {
+                None
+            }
         }
         "playlist" => {
             if id.is_empty()
@@ -236,7 +248,8 @@ pub fn open_youtube_url(uri: &str) -> Option<String> {
             {
                 None
             } else {
-                Some(format!("https://www.youtube.com/playlist?list={id}"))
+                let list_id = id.strip_prefix("VL").unwrap_or(id);
+                Some(format!("https://music.youtube.com/playlist?list={list_id}"))
             }
         }
         _ => None,
@@ -706,17 +719,29 @@ mod tests {
         );
         assert_eq!(
             open_youtube_url("spotify:track:dQw4w9WgXcQ").as_deref(),
-            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
         );
         assert_eq!(
             open_youtube_url("spotify:album:yt_dQw4w9WgXcQ").as_deref(),
-            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            open_youtube_url("spotify:album:MPREb_test123").as_deref(),
+            Some("https://music.youtube.com/browse/MPREb_test123")
+        );
+        assert_eq!(
+            open_youtube_url("spotify:album:OLAK5uy_test123").as_deref(),
+            Some("https://music.youtube.com/playlist?list=OLAK5uy_test123")
+        );
+        assert_eq!(
+            open_youtube_url("spotify:artist:UCuAXFkgsw1L7xaCfnd5JJOw").as_deref(),
+            Some("https://music.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw")
         );
         assert_eq!(open_youtube_url("spotify:playlist:12"), None);
         assert_eq!(open_youtube_url("spotify:playlist:explore_0"), None);
         assert_eq!(
             open_youtube_url("spotify:playlist:PL12345").as_deref(),
-            Some("https://www.youtube.com/playlist?list=PL12345")
+            Some("https://music.youtube.com/playlist?list=PL12345")
         );
     }
 

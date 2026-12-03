@@ -1692,7 +1692,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             "create" => {
                 app.dialog = Some(Dialog::CreatePlaylist {
                     name: "Autumn drives".into(),
-                    public: false,
+                    mode: crate::model::CreatePlaylistMode::Custom,
+                    link: String::new(),
                     add_uris: vec!["spotify:track:trk1".into()],
                 })
             }
@@ -2956,14 +2957,15 @@ mod tests {
             );
             let Some(Dialog::CreatePlaylist {
                 name,
-                public,
+                mode,
                 add_uris,
+                ..
             }) = &app.dialog
             else {
                 panic!("saving the translated queue must open the existing playlist dialog");
             };
             assert_eq!(name, &app.queue_playlist_name());
-            assert!(!public);
+            assert_eq!(*mode, crate::model::CreatePlaylistMode::Custom);
             assert_eq!(add_uris, &saved_uris);
             app.dialog = None;
             let tree = accessible_frame(&ctx, &mut app, vec![]);
@@ -8515,7 +8517,8 @@ mod tests {
                         } else {
                             Dialog::CreatePlaylist {
                                 name: "Peak Masculinity".into(),
-                                public: false,
+                                mode: crate::model::CreatePlaylistMode::Custom,
+                                link: String::new(),
                                 add_uris: vec!["spotify:track:trk1".into()],
                             }
                         });
@@ -10030,7 +10033,8 @@ mod tests {
             Dialog::Shortcuts,
             Dialog::CreatePlaylist {
                 name: "x".into(),
-                public: true,
+                mode: crate::model::CreatePlaylistMode::Custom,
+                link: String::new(),
                 add_uris: vec![],
             },
             Dialog::EditPlaylist {
@@ -13752,6 +13756,63 @@ mod tests {
             }),
             "the selected category replaces the placeholders"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn new_playlist_dialog_toggles_custom_and_link_modes() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("new-playlist-link-mode");
+        app.backend.set_offline(true);
+        app.dialog = Some(Dialog::CreatePlaylist {
+            name: String::new(),
+            mode: crate::model::CreatePlaylistMode::default(),
+            link: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into(),
+            add_uris: Vec::new(),
+        });
+
+        accessible_frame(&ctx, &mut app, vec![]);
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::CreatePlaylist {
+                mode: crate::model::CreatePlaylistMode::Custom,
+                ..
+            })
+        ));
+        let link_tab = accessible_node(&tree, "Link", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(link_tab, AccessibleAction::Click, None)],
+        );
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::CreatePlaylist {
+                mode: crate::model::CreatePlaylistMode::Link,
+                ..
+            })
+        ));
+
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert!(app.dialog_rect.expect("link playlist dialog").height() <= 360.0);
+        let create = accessible_node(&tree, "Create", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(create, AccessibleAction::Click, None)],
+        );
+        assert!(app.playlist_busy);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::CreatePlaylist {
+                mode: crate::model::CreatePlaylistMode::Link,
+                ref link,
+                ..
+            }) if link == "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        ));
         app.backend.shutdown();
     }
 }

@@ -24,7 +24,7 @@ use crate::eq::{NUM_CHANNELS, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::sink::{AtomicVolume, AudioControl, AudioPacket, RodioSink, Sink as _};
 use crate::vis::{AudioTap, Tapped};
-use crate::youtube::models::{decode_artist_id, encode_artist_id};
+use crate::youtube::models::decode_artist_id;
 use crate::youtube::process::NoWindow;
 use crate::youtube::{DownloadManager, Extractor, SearchCache, YtTrack, cookies, ytdlp};
 
@@ -1290,6 +1290,24 @@ fn advance_queue(
     None
 }
 
+fn cached_context_uris(
+    explore_cache: &Mutex<HashMap<String, Vec<YtTrack>>>,
+    key: &str,
+) -> Vec<String> {
+    explore_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .filter(|t| !t.is_empty())
+        .map(|tracks| {
+            tracks
+                .iter()
+                .map(|t| format!("spotify:track:{}", t.id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn resolve_context_uris(
     db: &SearchCache,
     explore_cache: &Mutex<HashMap<String, Vec<YtTrack>>>,
@@ -1307,16 +1325,9 @@ fn resolve_context_uris(
             .collect();
     }
     if let Some(pl_id_str) = context_uri.strip_prefix("spotify:playlist:") {
-        if let Some(tracks) = explore_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(pl_id_str)
-            .filter(|t| !t.is_empty())
-        {
-            return tracks
-                .iter()
-                .map(|t| format!("spotify:track:{}", t.id))
-                .collect();
+        let cached = cached_context_uris(explore_cache, pl_id_str);
+        if !cached.is_empty() {
+            return cached;
         }
         if let Ok(pl_id) = pl_id_str.parse::<i64>()
             && let Ok(tracks) = db.get_playlist_tracks(pl_id)
@@ -1327,19 +1338,37 @@ fn resolve_context_uris(
                 .collect();
         }
     }
-    if let Some(artist_id) = context_uri.strip_prefix("spotify:artist:")
-        && let Some(name) = decode_artist_id(artist_id)
-        && let Ok(tracks) = db.search_local(&name)
-    {
-        return tracks
-            .into_iter()
-            .map(|t| format!("spotify:track:{}", t.id))
-            .collect();
+    if let Some(artist_id) = context_uri.strip_prefix("spotify:artist:") {
+        let cached = cached_context_uris(explore_cache, &format!("artist:{artist_id}"));
+        if !cached.is_empty() {
+            return cached;
+        }
+        if let Some(name) = decode_artist_id(artist_id)
+            && let Ok(tracks) = db.search_local(&name)
+            && !tracks.is_empty()
+        {
+            return tracks
+                .into_iter()
+                .map(|t| format!("spotify:track:{}", t.id))
+                .collect();
+        }
+        if let Ok(tracks) = db.tracks_by_artist_id(artist_id, 50)
+            && !tracks.is_empty()
+        {
+            return tracks
+                .into_iter()
+                .map(|t| format!("spotify:track:{}", t.id))
+                .collect();
+        }
     }
-    if let Some(album_id) = context_uri.strip_prefix("spotify:album:")
-        && let Some(vid) = album_id.strip_prefix("yt_")
-    {
-        return vec![format!("spotify:track:{vid}")];
+    if let Some(album_id) = context_uri.strip_prefix("spotify:album:") {
+        let cached = cached_context_uris(explore_cache, &format!("album:{album_id}"));
+        if !cached.is_empty() {
+            return cached;
+        }
+        if let Some(vid) = album_id.strip_prefix("yt_") {
+            return vec![format!("spotify:track:{vid}")];
+        }
     }
     Vec::new()
 }
@@ -1350,20 +1379,22 @@ pub fn video_id_from_uri(uri: &str) -> Option<&str> {
 }
 
 fn local_track_from_yt(t: &YtTrack) -> LocalTrack {
-    let artist_id = encode_artist_id(&t.artist);
+    let artists = t.resolved_artists();
     LocalTrack {
         uri: format!("spotify:track:{}", t.id),
         title: t.title.clone(),
-        artists: vec![ArtistRef {
-            id: Some(artist_id.clone()),
-            name: t.artist.clone(),
-            uri: Some(format!("spotify:artist:{artist_id}")),
-        }],
-        album: if t.artist.is_empty() {
-            "YouTube".to_string()
-        } else {
-            t.artist.clone()
-        },
+        artists,
+        album: t
+            .album_name
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| {
+                if t.artist.is_empty() {
+                    "YouTube Music".to_string()
+                } else {
+                    t.artist.clone()
+                }
+            }),
         art_url: (!t.thumbnail.is_empty()).then(|| t.thumbnail.clone()),
         art_small_url: (!t.thumbnail.is_empty()).then(|| t.thumbnail.clone()),
         duration_ms: (t.duration_secs.max(0.0) * 1000.0).round() as u32,
@@ -1831,11 +1862,22 @@ mod tests {
             thumbnail: String::new(),
             duration_secs: 213.0,
             stream_url: None,
+            artists: vec![(
+                Some("UCuAXFkgsw1L7xaCfnd5JJOw".into()),
+                "Rick Astley".into(),
+            )],
+            album_name: Some("Whenever You Need Somebody".into()),
+            album_id: Some("MPREb_rick1987".into()),
         };
         db.upsert_tracks(std::slice::from_ref(&sample)).unwrap();
 
         let mut explore_map = HashMap::new();
         explore_map.insert("explore_0".to_string(), vec![sample.clone()]);
+        explore_map.insert("album:MPREb_rick1987".to_string(), vec![sample.clone()]);
+        explore_map.insert(
+            "artist:UCuAXFkgsw1L7xaCfnd5JJOw".to_string(),
+            vec![sample.clone()],
+        );
         let explore_cache = Mutex::new(explore_map);
 
         assert_eq!(
@@ -1846,14 +1888,35 @@ mod tests {
             resolve_context_uris(&db, &explore_cache, "spotify:playlist:explore_0"),
             vec!["spotify:track:dQw4w9WgXcQ".to_string()]
         );
-        let artist_uri = format!("spotify:artist:{}", encode_artist_id("Rick Astley"));
+        let artist_uri = format!(
+            "spotify:artist:{}",
+            crate::youtube::models::encode_artist_id("Rick Astley")
+        );
         assert_eq!(
             resolve_context_uris(&db, &explore_cache, &artist_uri),
             vec!["spotify:track:dQw4w9WgXcQ".to_string()]
         );
         assert_eq!(
+            resolve_context_uris(
+                &db,
+                &explore_cache,
+                "spotify:artist:UCuAXFkgsw1L7xaCfnd5JJOw"
+            ),
+            vec!["spotify:track:dQw4w9WgXcQ".to_string()]
+        );
+        assert_eq!(
+            resolve_context_uris(&db, &explore_cache, "spotify:album:MPREb_rick1987"),
+            vec!["spotify:track:dQw4w9WgXcQ".to_string()]
+        );
+        assert_eq!(
             resolve_context_uris(&db, &explore_cache, "spotify:album:yt_dQw4w9WgXcQ"),
             vec!["spotify:track:dQw4w9WgXcQ".to_string()]
+        );
+        let local = local_track_from_yt(&sample);
+        assert_eq!(local.album, "Whenever You Need Somebody");
+        assert_eq!(
+            local.artists[0].id.as_deref(),
+            Some("UCuAXFkgsw1L7xaCfnd5JJOw")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

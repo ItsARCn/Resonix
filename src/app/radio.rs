@@ -191,7 +191,8 @@ impl App {
             .unwrap_or_else(|| gettext(self.locale, "Radio").into_owned());
         self.actions.push(Action::CreatePlaylist {
             name,
-            public: false,
+            mode: crate::model::CreatePlaylistMode::Custom,
+            link: String::new(),
             add_uris,
         });
     }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::db::SearchCache;
-use super::extractor::Extractor;
+use super::innertube::InnerTubeClient;
 use super::models::{ExploreSection, YtTrack};
 
 const RECENTLY_PLAYED_LIMIT: usize = 20;
@@ -21,53 +21,121 @@ struct ExploreQuery {
 
 pub async fn build_explore(
     db: &SearchCache,
-    extractor: &Extractor,
+    innertube: &InnerTubeClient,
 ) -> Result<Vec<ExploreSection>, String> {
     let listen_count = db.listen_count().unwrap_or(0);
     let mut sections: Vec<ExploreSection> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    let mut queries = if listen_count < 5 {
-        starter_queries()
-    } else {
-        let recent = db
-            .recently_played(RECENTLY_PLAYED_LIMIT)
-            .unwrap_or_default();
-        let artist_signals = db.artist_affinities(12).unwrap_or_default();
-        let keywords = db.title_keywords(20).unwrap_or_default();
-        let recent_ids = db.recent_track_ids(14).unwrap_or_default();
-        seen_ids.extend(recent_ids);
-
-        if !recent.is_empty() {
-            seen_ids.extend(recent.iter().map(|track| track.id.clone()));
-            sections.push(ExploreSection {
-                title: "Jump Back In".to_string(),
-                tracks: recent.clone(),
-            });
+    if listen_count < 5 {
+        if let Ok(home) = innertube.browse_home().await {
+            for (title, tracks) in home.sections {
+                let filtered = select_section_tracks(tracks, &mut seen_ids);
+                if !filtered.is_empty() {
+                    let _ = db.upsert_tracks(&filtered);
+                    sections.push(ExploreSection {
+                        title,
+                        tracks: filtered,
+                    });
+                }
+            }
         }
 
-        personalized_queries(&artist_signals, &keywords, &recent, listen_count)
-    };
+        if sections.len() >= 3 {
+            return Ok(sections);
+        }
 
+        let mut queries = starter_queries();
+        dedupe_queries(&mut queries);
+        queries.sort_by_key(|b| std::cmp::Reverse(b.score));
+        queries.truncate(MAX_EXPLORE_QUERIES.saturating_sub(sections.len()));
+
+        let results: Vec<Vec<YtTrack>> =
+            futures_util::future::join_all(queries.iter().map(|seed| async {
+                let mut tracks = Vec::new();
+                let mut result_seen = HashSet::new();
+                if let Ok(ytm_tracks) = innertube
+                    .search_songs(seed.query.as_str(), seed.limit)
+                    .await
+                {
+                    append_unique(&mut tracks, &mut result_seen, ytm_tracks);
+                }
+                tracks
+            }))
+            .await;
+
+        for (seed, tracks) in queries.into_iter().zip(results) {
+            let filtered = select_section_tracks(tracks, &mut seen_ids);
+            if !filtered.is_empty() {
+                let _ = db.upsert_tracks(&filtered);
+                sections.push(ExploreSection {
+                    title: seed.title,
+                    tracks: filtered,
+                });
+            }
+        }
+        return Ok(sections);
+    }
+
+    let recent = db
+        .recently_played(RECENTLY_PLAYED_LIMIT)
+        .unwrap_or_default();
+    let artist_signals = db.artist_affinities(12).unwrap_or_default();
+    let keywords = db.title_keywords(20).unwrap_or_default();
+    let recent_ids = db.recent_track_ids(14).unwrap_or_default();
+    seen_ids.extend(recent_ids);
+
+    if !recent.is_empty() {
+        seen_ids.extend(recent.iter().map(|track| track.id.clone()));
+        sections.push(ExploreSection {
+            title: "Jump Back In".to_string(),
+            tracks: recent.clone(),
+        });
+    }
+
+    let mut queries = personalized_queries(&artist_signals, &keywords, &recent, listen_count);
     dedupe_queries(&mut queries);
     queries.sort_by_key(|b| std::cmp::Reverse(b.score));
     queries.truncate(MAX_EXPLORE_QUERIES);
 
-    let results: Vec<Vec<YtTrack>> =
+    let radio_seed = recent.first().map(|t| (t.id.clone(), t.title.clone()));
+    let (home_res, radio_res, results) = tokio::join!(
+        innertube.browse_home(),
+        async {
+            if let Some((vid, _)) = &radio_seed {
+                innertube.radio(vid).await
+            } else {
+                Ok(Vec::new())
+            }
+        },
         futures_util::future::join_all(queries.iter().map(|seed| async {
             let mut tracks = Vec::new();
             let mut result_seen = HashSet::new();
-
-            if let Ok(youtube_tracks) = extractor
-                .search_youtube(seed.query.as_str(), seed.limit)
+            if let Ok(ytm_tracks) = innertube
+                .search_songs(seed.query.as_str(), seed.limit)
                 .await
             {
-                append_unique(&mut tracks, &mut result_seen, youtube_tracks);
+                append_unique(&mut tracks, &mut result_seen, ytm_tracks);
             }
-
             tracks
         }))
-        .await;
+    );
+
+    if let (Some((_, title)), Ok(radio_tracks)) = (radio_seed, radio_res) {
+        let filtered = select_section_tracks(radio_tracks, &mut seen_ids);
+        if !filtered.is_empty() {
+            let _ = db.upsert_tracks(&filtered);
+            let label = clean_track_title(&title);
+            sections.push(ExploreSection {
+                title: if label.is_empty() {
+                    "Up Next Radio".to_string()
+                } else {
+                    format!("Radio: {}", compact_title(&label, 28))
+                },
+                tracks: filtered,
+            });
+        }
+    }
 
     for (seed, tracks) in queries.into_iter().zip(results) {
         let filtered = select_section_tracks(tracks, &mut seen_ids);
@@ -80,23 +148,35 @@ pub async fn build_explore(
         }
     }
 
+    if let Ok(home) = home_res {
+        for (title, tracks) in home.sections {
+            if sections.len() >= 8 {
+                break;
+            }
+            let filtered = select_section_tracks(tracks, &mut seen_ids);
+            if !filtered.is_empty() {
+                let _ = db.upsert_tracks(&filtered);
+                sections.push(ExploreSection {
+                    title,
+                    tracks: filtered,
+                });
+            }
+        }
+    }
+
     Ok(sections)
 }
 
 fn starter_queries() -> Vec<ExploreQuery> {
     let starters = [
-        ("Popular Right Now", "popular music hits official audio", 92),
-        ("Fresh Finds", "new music discoveries official audio", 88),
-        ("Chill Vibes", "chill relaxing songs official audio", 84),
-        ("Upbeat Energy", "upbeat energetic songs official audio", 82),
-        ("Indie Corner", "indie music discoveries official audio", 80),
-        (
-            "Electronic Beats",
-            "electronic dance songs official audio",
-            78,
-        ),
-        ("Acoustic Sessions", "acoustic singer songwriter songs", 76),
-        ("R&B Soul", "rnb soul songs official audio", 74),
+        ("Popular Right Now", "top hits", 92),
+        ("Fresh Finds", "new music releases", 88),
+        ("Chill Vibes", "chill relaxing", 84),
+        ("Upbeat Energy", "upbeat pop dance", 82),
+        ("Indie Corner", "indie alternative", 80),
+        ("Electronic Beats", "electronic dance", 78),
+        ("Acoustic Sessions", "acoustic singer songwriter", 76),
+        ("R&B Soul", "rnb soul", 74),
     ];
     let offset = chrono_bucket() % starters.len();
     let mut queries = Vec::new();
@@ -122,9 +202,9 @@ fn personalized_queries(
 
     for (rank, (artist, total, recent_count)) in artist_signals.iter().take(4).enumerate() {
         let strategies = [
-            format!("{artist} similar artists songs"),
-            format!("{artist} radio similar songs"),
-            format!("music like {artist} official audio"),
+            artist.to_string(),
+            format!("{artist} essentials"),
+            format!("songs like {artist}"),
         ];
         let pick = simple_hash(artist) % strategies.len();
         queries.push(ExploreQuery {
@@ -173,7 +253,7 @@ fn personalized_queries(
                     .collect::<Vec<_>>()
                     .join(" & ")
             ),
-            query: format!("{} songs official audio", chunk.join(" ")),
+            query: chunk.join(" "),
             limit: 20,
             score: 96 - rank as i64 * 6,
         });
@@ -294,6 +374,9 @@ fn track_quality(track: &YtTrack, index: usize) -> i64 {
     }
     if !track.thumbnail.is_empty() {
         score += 8;
+    }
+    if track.album_id.is_some() {
+        score += 10;
     }
     let title = track.title.to_lowercase();
     if title.contains("official audio") || title.contains("official video") {

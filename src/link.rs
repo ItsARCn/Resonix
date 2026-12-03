@@ -192,14 +192,56 @@ fn parse_youtube(text: &str) -> Option<String> {
     ) {
         return None;
     }
-    if let Some((_, query)) = path_and_query.split_once('?') {
-        let query = query.split('#').next().unwrap_or(query);
+    let (path_raw, query_raw) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q.split('#').next().unwrap_or(q))),
+        None => (
+            path_and_query.split('#').next().unwrap_or(path_and_query),
+            None,
+        ),
+    };
+    let path = path_raw.trim_matches('/');
+
+    if let Some(rest) = path.strip_prefix("browse/") {
+        let id = rest.split('/').next().unwrap_or("").trim();
+        if id.starts_with("MPREb_") && !id.contains([' ', '\n']) {
+            return Some(format!("spotify:album:{id}"));
+        }
+        if let Some(pl_id) = id.strip_prefix("VL")
+            && !pl_id.is_empty()
+            && !pl_id.contains([' ', '\n'])
+        {
+            return Some(format!("spotify:playlist:{pl_id}"));
+        }
+        if id.starts_with("UC") && id.len() > 2 && !id.contains([' ', '\n']) {
+            return Some(format!("spotify:artist:{id}"));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("channel/") {
+        let id = rest.split('/').next().unwrap_or("").trim();
+        if id.starts_with("UC") && id.len() > 2 && !id.contains([' ', '\n']) {
+            return Some(format!("spotify:artist:{id}"));
+        }
+    }
+
+    if let Some(query) = query_raw {
+        let mut list_id: Option<&str> = None;
         for param in query.split('&') {
             if let Some(v) = param.strip_prefix("v=")
                 && !v.is_empty()
             {
                 return Some(format!("spotify:track:{v}"));
             }
+            if let Some(list) = param.strip_prefix("list=")
+                && !list.is_empty()
+            {
+                list_id = Some(list);
+            }
+        }
+        if let Some(list) = list_id {
+            if list.starts_with("OLAK5uy_") {
+                return Some(format!("spotify:album:{list}"));
+            }
+            return Some(format!("spotify:playlist:{list}"));
         }
     }
     None
@@ -352,6 +394,46 @@ mod tests {
             "spotify:search:zero%00byte",
         ] {
             assert_eq!(parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn youtube_and_youtube_music_links_map_to_internal_uris() {
+        for (link, expected) in [
+            (
+                "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ",
+                "spotify:track:dQw4w9WgXcQ",
+            ),
+            (
+                "https://youtu.be/dQw4w9WgXcQ?si=abc",
+                "spotify:track:dQw4w9WgXcQ",
+            ),
+            (
+                "https://music.youtube.com/browse/MPREb_4p6k9s2t",
+                "spotify:album:MPREb_4p6k9s2t",
+            ),
+            (
+                "https://music.youtube.com/playlist?list=OLAK5uy_example123",
+                "spotify:album:OLAK5uy_example123",
+            ),
+            (
+                "https://music.youtube.com/playlist?list=PL1234567890",
+                "spotify:playlist:PL1234567890",
+            ),
+            (
+                "https://music.youtube.com/browse/VLPL1234567890",
+                "spotify:playlist:PL1234567890",
+            ),
+            (
+                "https://music.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw",
+                "spotify:artist:UCuAXFkgsw1L7xaCfnd5JJOw",
+            ),
+            (
+                "https://music.youtube.com/browse/UCuAXFkgsw1L7xaCfnd5JJOw",
+                "spotify:artist:UCuAXFkgsw1L7xaCfnd5JJOw",
+            ),
+        ] {
+            assert_eq!(parse(link).as_deref(), Some(expected), "{link}");
         }
     }
 }

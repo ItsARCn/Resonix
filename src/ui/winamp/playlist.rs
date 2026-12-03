@@ -808,7 +808,8 @@ fn list_menu(app: &mut App, ui: &mut egui::Ui, rows: &[Row], queue_uris: &[Strin
         uris.extend(queue_uris.iter().cloned());
         app.actions.push(Action::CreatePlaylist {
             name: app.queue_playlist_name(),
-            public: false,
+            mode: crate::model::CreatePlaylistMode::Custom,
+            link: String::new(),
             add_uris: uris,
         });
     }
