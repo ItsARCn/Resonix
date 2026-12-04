@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,8 +24,10 @@ use crate::eq::{NUM_CHANNELS, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::sink::{AtomicVolume, AudioControl, AudioPacket, RodioSink, Sink as _};
 use crate::vis::{AudioTap, Tapped};
+use crate::youtube::innertube::InnerTubeClient;
 use crate::youtube::models::decode_artist_id;
 use crate::youtube::process::NoWindow;
+use crate::youtube::stream_cache::{self, ProgressiveAudioReader, ProgressiveHandle};
 use crate::youtube::{DownloadManager, Extractor, SearchCache, YtTrack, cookies, ytdlp};
 
 #[derive(Clone, Debug)]
@@ -438,11 +440,44 @@ struct FeederControl {
     inbox: Mutex<VecDeque<FeederCmd>>,
 }
 
+enum AudioSource {
+    File(PathBuf),
+    Progressive(ProgressiveAudioReader),
+}
+
+enum DecodedInput {
+    File(BufReader<File>),
+    Progressive(BufReader<ProgressiveAudioReader>),
+}
+
+impl Read for DecodedInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Progressive(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for DecodedInput {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(pos),
+            Self::Progressive(r) => r.seek(pos),
+        }
+    }
+}
+
 enum FeederCmd {
-    PlayFile {
+    PlaySource {
         generation: u64,
-        path: PathBuf,
+        source: AudioSource,
         start_ms: u32,
+        play: bool,
+    },
+    Seek {
+        generation: u64,
+        position_ms: u32,
         play: bool,
     },
     Pause,
@@ -451,14 +486,13 @@ enum FeederCmd {
     Shutdown,
 }
 
-#[derive(Debug)]
 enum EngineMsg {
     Cmd(PlayerCommand),
     TrackReady {
         generation: u64,
         uri: String,
         track: LocalTrack,
-        path: PathBuf,
+        source: AudioSource,
         start_ms: u32,
         play: bool,
         same_uri_replay: bool,
@@ -495,6 +529,7 @@ impl Engine {
         config: &EngineConfig,
         db: Arc<SearchCache>,
         extractor: Arc<Extractor>,
+        innertube: Arc<InnerTubeClient>,
         explore_cache: Arc<Mutex<HashMap<String, Vec<YtTrack>>>>,
         notify: Notify,
     ) -> Result<Self> {
@@ -544,8 +579,9 @@ impl Engine {
         });
 
         let cache_dir = config.effective_cache_dir();
+        let persist_cache = config.audio_cache_dir.is_some();
         let state_dir = extractor.data_dir().to_path_buf();
-        let cache_limit = config.audio_cache_limit;
+        let cache_limit = persist_cache.then_some(config.audio_cache_limit).flatten();
         let engine_state = Arc::clone(&state);
         let engine_queue = Arc::clone(&queue);
         let engine_tracks = Arc::clone(&tracks);
@@ -561,8 +597,10 @@ impl Engine {
                 engine_msg_tx,
                 db,
                 extractor,
+                innertube,
                 explore_cache,
                 cache_dir,
+                persist_cache,
                 state_dir,
                 cache_limit,
                 engine_state,
@@ -663,14 +701,30 @@ fn push_feeder(ctl: &FeederControl, cmd: FeederCmd) {
     ctl.wake.notify_all();
 }
 
+struct ActiveLoad {
+    abort: tokio::task::AbortHandle,
+    stream: Arc<Mutex<Option<ProgressiveHandle>>>,
+}
+
+impl ActiveLoad {
+    fn cancel(&self) {
+        self.abort.abort();
+        if let Some(handle) = self.stream.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            handle.cancel();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     mut msg_rx: mpsc::UnboundedReceiver<EngineMsg>,
     msg_tx: mpsc::UnboundedSender<EngineMsg>,
     db: Arc<SearchCache>,
     extractor: Arc<Extractor>,
+    innertube: Arc<InnerTubeClient>,
     explore_cache: Arc<Mutex<HashMap<String, Vec<YtTrack>>>>,
     cache_dir: PathBuf,
+    persist_cache: bool,
     state_dir: PathBuf,
     cache_limit: Option<u64>,
     state: Arc<Mutex<LocalState>>,
@@ -682,22 +736,38 @@ async fn run_coordinator(
     notify: Notify,
 ) {
     let mut load_gen: u64 = 0;
+    let mut active_load: Option<ActiveLoad> = None;
+    let mut active_stream: Option<ProgressiveHandle> = None;
+    let mut loaded_uri: Option<String> = None;
+    let mut prefetched_uri: Option<String> = None;
 
     let emit_state = |st: &Arc<Mutex<LocalState>>, notify: &Notify| {
         let snapshot = st.lock().unwrap_or_else(|p| p.into_inner()).clone();
         notify(EngineEvent::State(snapshot));
     };
 
+    #[allow(clippy::too_many_arguments)]
     let start_uri = |uri: String,
                      start_ms: u32,
                      play: bool,
                      load_gen: &mut u64,
+                     active_load: &mut Option<ActiveLoad>,
+                     active_stream: &mut Option<ProgressiveHandle>,
+                     loaded_uri: &mut Option<String>,
                      queue: &Arc<Mutex<QueueState>>,
                      state: &Arc<Mutex<LocalState>>,
                      tracks: &Arc<Mutex<HashMap<String, LocalTrack>>>,
                      audio: &Arc<AudioControl>,
                      feeder_ctl: &Arc<FeederControl>,
                      notify: &Notify| {
+        if let Some(prev) = active_load.take() {
+            prev.cancel();
+        }
+        if let Some(prev_stream) = active_stream.take() {
+            prev_stream.cancel();
+        }
+        *loaded_uri = None;
+
         *load_gen = load_gen.wrapping_add(1);
         let track_gen = *load_gen;
         feeder_ctl.generation.store(track_gen, Ordering::SeqCst);
@@ -755,24 +825,30 @@ async fn run_coordinator(
 
         let db = Arc::clone(&db);
         let extractor = Arc::clone(&extractor);
+        let innertube = Arc::clone(&innertube);
         let cache_dir = cache_dir.clone();
         let state_dir = state_dir.clone();
         let msg_tx = msg_tx.clone();
         let feeder_ctl = Arc::clone(feeder_ctl);
+        let stream_slot = Arc::new(Mutex::new(None));
+        let task_stream_slot = Arc::clone(&stream_slot);
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             match prepare_audio_track(
                 &uri,
                 &db,
                 &extractor,
+                &innertube,
                 &cache_dir,
+                persist_cache,
                 &state_dir,
                 cache_limit,
                 track_gen,
+                task_stream_slot,
             )
             .await
             {
-                Ok((track, path)) => {
+                Ok((track, source)) => {
                     if feeder_ctl.generation.load(Ordering::SeqCst) != track_gen {
                         return;
                     }
@@ -780,7 +856,7 @@ async fn run_coordinator(
                         generation: track_gen,
                         uri,
                         track,
-                        path,
+                        source,
                         start_ms,
                         play,
                         same_uri_replay: same_uri,
@@ -797,17 +873,29 @@ async fn run_coordinator(
                 }
             }
         });
+        *active_load = Some(ActiveLoad {
+            abort: handle.abort_handle(),
+            stream: stream_slot,
+        });
     };
 
     while let Some(msg) = msg_rx.recv().await {
         match msg {
-            EngineMsg::Shutdown => break,
+            EngineMsg::Shutdown => {
+                if let Some(prev) = active_load.take() {
+                    prev.cancel();
+                }
+                if let Some(prev_stream) = active_stream.take() {
+                    prev_stream.cancel();
+                }
+                break;
+            }
 
             EngineMsg::TrackReady {
                 generation,
                 uri,
                 track,
-                path,
+                source,
                 start_ms,
                 play,
                 same_uri_replay,
@@ -815,6 +903,11 @@ async fn run_coordinator(
                 if generation != load_gen {
                     continue;
                 }
+                active_stream = active_load
+                    .take()
+                    .and_then(|l| l.stream.lock().unwrap_or_else(|p| p.into_inner()).take());
+                loaded_uri = Some(uri.clone());
+
                 tracks
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -833,15 +926,15 @@ async fn run_coordinator(
                 audio.track_changed();
                 push_feeder(
                     &feeder_ctl,
-                    FeederCmd::PlayFile {
+                    FeederCmd::PlaySource {
                         generation,
-                        path,
+                        source,
                         start_ms,
                         play,
                     },
                 );
 
-                {
+                let repeat = {
                     let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
                     st.track = Some(track);
                     st.loading = false;
@@ -856,8 +949,54 @@ async fn run_coordinator(
                         st.playback = Playback::Paused;
                         st.position_at = None;
                     }
-                }
+                    st.repeat
+                };
                 emit_state(&state, &notify);
+
+                // Warm next queued track's InnerTube stream URL & metadata after playback settles.
+                if let Some(next_uri) = peek_next_uri(&queue, repeat)
+                    && next_uri != uri
+                    && prefetched_uri.as_deref() != Some(next_uri.as_str())
+                {
+                    prefetched_uri = Some(next_uri.clone());
+                    let db = Arc::clone(&db);
+                    let innertube = Arc::clone(&innertube);
+                    let cache_dir = cache_dir.clone();
+                    let state_dir = state_dir.clone();
+                    let feeder_ctl = Arc::clone(&feeder_ctl);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        if feeder_ctl.generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        let Some(vid) = video_id_from_uri(&next_uri) else {
+                            return;
+                        };
+                        if DownloadManager::new(&state_dir)
+                            .existing_path_for(vid)
+                            .is_some()
+                            || cached_audio_path(&cache_dir, vid).is_some()
+                        {
+                            return;
+                        }
+                        let vid_owned = vid.to_string();
+                        let db_meta = Arc::clone(&db);
+                        let has_meta = tokio::task::spawn_blocking({
+                            let vid_owned = vid_owned.clone();
+                            move || db_meta.get_track_by_id(&vid_owned).ok().flatten().is_some()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !has_meta && let Ok(meta) = innertube.metadata(&vid_owned).await {
+                            let db_up = Arc::clone(&db);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = db_up.upsert_tracks(&[meta]);
+                            })
+                            .await;
+                        }
+                        let _ = innertube.resolve_stream(&vid_owned).await;
+                    });
+                }
             }
 
             EngineMsg::TrackError {
@@ -867,6 +1006,13 @@ async fn run_coordinator(
                 if generation != load_gen {
                     continue;
                 }
+                if let Some(prev) = active_load.take() {
+                    prev.cancel();
+                }
+                if let Some(prev_stream) = active_stream.take() {
+                    prev_stream.cancel();
+                }
+                loaded_uri = None;
                 audio.stopped();
                 push_feeder(&feeder_ctl, FeederCmd::Stop);
                 {
@@ -896,6 +1042,9 @@ async fn run_coordinator(
                             0,
                             true,
                             &mut load_gen,
+                            &mut active_load,
+                            &mut active_stream,
+                            &mut loaded_uri,
                             &queue,
                             &state,
                             &tracks,
@@ -912,6 +1061,9 @@ async fn run_coordinator(
                         0,
                         true,
                         &mut load_gen,
+                        &mut active_load,
+                        &mut active_stream,
+                        &mut loaded_uri,
                         &queue,
                         &state,
                         &tracks,
@@ -920,6 +1072,13 @@ async fn run_coordinator(
                         &notify,
                     );
                 } else {
+                    if let Some(prev) = active_load.take() {
+                        prev.cancel();
+                    }
+                    if let Some(prev_stream) = active_stream.take() {
+                        prev_stream.cancel();
+                    }
+                    loaded_uri = None;
                     push_feeder(&feeder_ctl, FeederCmd::Stop);
                     {
                         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -975,6 +1134,9 @@ async fn run_coordinator(
                             0,
                             true,
                             &mut load_gen,
+                            &mut active_load,
+                            &mut active_stream,
+                            &mut loaded_uri,
                             &queue,
                             &state,
                             &tracks,
@@ -993,6 +1155,9 @@ async fn run_coordinator(
                             0,
                             true,
                             &mut load_gen,
+                            &mut active_load,
+                            &mut active_stream,
+                            &mut loaded_uri,
                             &queue,
                             &state,
                             &tracks,
@@ -1001,6 +1166,13 @@ async fn run_coordinator(
                             &notify,
                         );
                     } else {
+                        if let Some(prev) = active_load.take() {
+                            prev.cancel();
+                        }
+                        if let Some(prev_stream) = active_stream.take() {
+                            prev_stream.cancel();
+                        }
+                        loaded_uri = None;
                         load_gen = load_gen.wrapping_add(1);
                         feeder_ctl.generation.store(load_gen, Ordering::SeqCst);
                         audio.interrupt();
@@ -1034,6 +1206,9 @@ async fn run_coordinator(
                             0,
                             true,
                             &mut load_gen,
+                            &mut active_load,
+                            &mut active_stream,
+                            &mut loaded_uri,
                             &queue,
                             &state,
                             &tracks,
@@ -1067,6 +1242,9 @@ async fn run_coordinator(
                             0,
                             true,
                             &mut load_gen,
+                            &mut active_load,
+                            &mut active_stream,
+                            &mut loaded_uri,
                             &queue,
                             &state,
                             &tracks,
@@ -1117,28 +1295,44 @@ async fn run_coordinator(
                 }
 
                 PlayerCommand::Seek(position_ms) => {
-                    let (current_uri, was_playing) = {
+                    let (current_uri, was_playing, was_loading) = {
                         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
                         let playing = st.playback == Playback::Playing;
+                        let loading = st.loading;
                         st.seek_sequence = st.seek_sequence.wrapping_add(1);
                         st.position_ms = position_ms;
                         st.position_at = playing.then(Instant::now);
-                        (st.track.as_ref().map(|t| t.uri.clone()), playing)
+                        (st.track.as_ref().map(|t| t.uri.clone()), playing, loading)
                     };
                     if let Some(uri) = current_uri {
                         audio.seeked();
-                        start_uri(
-                            uri,
-                            position_ms,
-                            was_playing,
-                            &mut load_gen,
-                            &queue,
-                            &state,
-                            &tracks,
-                            &audio,
-                            &feeder_ctl,
-                            &notify,
-                        );
+                        if !was_loading && loaded_uri.as_deref() == Some(uri.as_str()) {
+                            push_feeder(
+                                &feeder_ctl,
+                                FeederCmd::Seek {
+                                    generation: load_gen,
+                                    position_ms,
+                                    play: was_playing,
+                                },
+                            );
+                            emit_state(&state, &notify);
+                        } else {
+                            start_uri(
+                                uri,
+                                position_ms,
+                                was_playing,
+                                &mut load_gen,
+                                &mut active_load,
+                                &mut active_stream,
+                                &mut loaded_uri,
+                                &queue,
+                                &state,
+                                &tracks,
+                                &audio,
+                                &feeder_ctl,
+                                &notify,
+                            );
+                        }
                     } else {
                         emit_state(&state, &notify);
                     }
@@ -1247,6 +1441,9 @@ async fn run_coordinator(
                         spec.position_ms,
                         spec.play,
                         &mut load_gen,
+                        &mut active_load,
+                        &mut active_stream,
+                        &mut loaded_uri,
                         &queue,
                         &state,
                         &tracks,
@@ -1258,6 +1455,17 @@ async fn run_coordinator(
             },
         }
     }
+}
+
+fn peek_next_uri(queue: &Arc<Mutex<QueueState>>, repeat: RepeatMode) -> Option<String> {
+    let q = queue.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(first) = q.upcoming_uris().into_iter().next() {
+        return Some(first);
+    }
+    if repeat == RepeatMode::Context {
+        return q.active_uris.first().cloned();
+    }
+    None
 }
 
 fn advance_queue(
@@ -1402,20 +1610,34 @@ fn local_track_from_yt(t: &YtTrack) -> LocalTrack {
     }
 }
 
+fn cached_audio_path(cache_dir: &Path, video_id: &str) -> Option<PathBuf> {
+    for ext in ["m4a", "mp3", "flac", "wav", "ogg"] {
+        let candidate = cache_dir.join(format!("{video_id}.{ext}"));
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare_audio_track(
     uri: &str,
     db: &Arc<SearchCache>,
     extractor: &Arc<Extractor>,
+    innertube: &Arc<InnerTubeClient>,
     cache_dir: &Path,
+    persist_cache: bool,
     state_dir: &Path,
     cache_limit: Option<u64>,
     track_gen: u64,
-) -> Result<(LocalTrack, PathBuf)> {
+    stream_slot: Arc<Mutex<Option<ProgressiveHandle>>>,
+) -> Result<(LocalTrack, AudioSource)> {
     let video_id = video_id_from_uri(uri)
         .ok_or_else(|| anyhow!("Unsupported URI for YouTube playback: {uri}"))?
         .to_string();
 
-    // Look up metadata in SQLite, fetching from YouTube if unknown.
+    // Look up metadata in SQLite, resolving fast via InnerTube first then yt-dlp if unknown.
     let db_clone = Arc::clone(db);
     let vid_clone = video_id.clone();
     let existing = tokio::task::spawn_blocking(move || db_clone.get_track_by_id(&vid_clone))
@@ -1427,10 +1649,13 @@ async fn prepare_audio_track(
     let yt_track = match existing {
         Some(t) => t,
         None => {
-            let meta = extractor
-                .metadata(&video_id)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
+            let meta = match innertube.metadata(&video_id).await {
+                Ok(t) => t,
+                Err(_) => extractor
+                    .metadata(&video_id)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?,
+            };
             let db_clone = Arc::clone(db);
             let meta_clone = meta.clone();
             tokio::task::spawn_blocking(move || {
@@ -1449,32 +1674,57 @@ async fn prepare_audio_track(
     })
     .await;
 
-    // 1. Check offline downloaded MP3.
-    let dl_path = DownloadManager::new(state_dir).path_for(&video_id);
-    if dl_path.exists() {
-        return Ok((local_track, dl_path));
+    // 1. Check offline downloaded file (.m4a or legacy .mp3).
+    if let Some(dl_path) = DownloadManager::new(state_dir).existing_path_for(&video_id) {
+        return Ok((local_track, AudioSource::File(dl_path)));
     }
 
-    // 2. Check cached audio in cache_dir.
-    for ext in ["mp3", "m4a", "flac", "wav", "ogg"] {
-        let candidate = cache_dir.join(format!("{video_id}.{ext}"));
-        if candidate.exists() {
-            return Ok((local_track, candidate));
+    // 2. Check cached audio in cache_dir (when audio cache is enabled).
+    if persist_cache && let Some(candidate) = cached_audio_path(cache_dir, &video_id) {
+        return Ok((local_track, AudioSource::File(candidate)));
+    }
+
+    tokio::fs::create_dir_all(cache_dir).await?;
+    let final_m4a = cache_dir.join(format!("{video_id}.m4a"));
+    if persist_cache && let Some(limit) = cache_limit {
+        let dir = cache_dir.to_path_buf();
+        let keep = final_m4a.clone();
+        tokio::task::spawn_blocking(move || prune_cache_dir(&dir, &keep, limit));
+    }
+
+    // 3. Primary path: pure-Rust InnerTube resolution + progressive .m4a streaming into disk cache.
+    if let Ok(stream) = innertube.resolve_stream(&video_id).await {
+        let tmp_part = cache_dir.join(format!(".{video_id}.{track_gen}.part"));
+        match stream_cache::start_progressive_download(
+            innertube.http().clone(),
+            stream,
+            tmp_part,
+            persist_cache.then_some(final_m4a),
+        )
+        .await
+        {
+            Ok((reader, handle)) => {
+                *stream_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+                return Ok((local_track, AudioSource::Progressive(reader)));
+            }
+            Err(err) => {
+                log::debug!(
+                    "Progressive InnerTube stream failed for {video_id}, falling back to yt-dlp: {err}"
+                );
+                innertube.invalidate_stream(&video_id);
+            }
         }
     }
 
-    // 3. Download to temporary staging dir and move atomically into cache_dir.
-    crate::youtube::tools::wait_if_installing()
+    // 4. Fallback path: yt-dlp native .m4a / bestaudio fetch (zero ffmpeg transcode).
+    crate::youtube::tools::ensure_ytdlp_for_fallback(state_dir)
         .await
         .map_err(|e| anyhow!("{e}"))?;
-    tokio::fs::create_dir_all(cache_dir).await?;
     let tmp_dir = cache_dir.join(format!(".tmp-{track_gen}"));
     tokio::fs::create_dir_all(&tmp_dir).await?;
 
     let managed = ytdlp::managed_bin_path(state_dir);
-    let managed_ffmpeg = ytdlp::managed_ffmpeg_path(state_dir);
     let bin = ytdlp::resolve_bin(Some(&managed));
-    let ffmpeg_loc = ytdlp::ffmpeg_location_arg(Some(&managed_ffmpeg));
     let out_tmpl = tmp_dir
         .join(format!("{video_id}.%(ext)s"))
         .to_string_lossy()
@@ -1482,21 +1732,16 @@ async fn prepare_audio_track(
     let url = format!("https://www.youtube.com/watch?v={video_id}");
 
     let mut cmd = tokio::process::Command::new(&bin);
+    cmd.kill_on_drop(true);
     cmd.no_window();
     cmd.args([
         "--no-playlist",
         "--no-warnings",
-        "--extract-audio",
-        "--audio-format",
-        "mp3",
-        "--audio-quality",
-        "0",
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio",
         "-o",
         &out_tmpl,
     ]);
-    if let Some(loc) = &ffmpeg_loc {
-        cmd.arg("--ffmpeg-location").arg(loc);
-    }
     cmd.args(cookies::current_args());
     cmd.arg(&url);
 
@@ -1516,29 +1761,27 @@ async fn prepare_audio_track(
         return Err(anyhow!(msg));
     }
 
-    let final_path = cache_dir.join(format!("{video_id}.mp3"));
-    let staged_mp3 = tmp_dir.join(format!("{video_id}.mp3"));
-    if staged_mp3.exists() {
-        let _ = tokio::fs::rename(&staged_mp3, &final_path).await;
-    } else if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
+    let mut moved_target: Option<PathBuf> = None;
+    if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let p = entry.path();
             if p.is_file() {
                 let target = cache_dir.join(
                     p.file_name()
-                        .unwrap_or_else(|| std::ffi::OsStr::new("audio.mp3")),
+                        .unwrap_or_else(|| std::ffi::OsStr::new("audio.m4a")),
                 );
-                let _ = tokio::fs::rename(&p, &target).await;
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                return Ok((local_track, target));
+                if tokio::fs::rename(&p, &target).await.is_ok() {
+                    moved_target = Some(target);
+                    break;
+                }
             }
         }
     }
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
-    if !final_path.exists() {
+    let Some(final_path) = moved_target.filter(|p| p.exists()) else {
         return Err(anyhow!("Audio file missing after yt-dlp finished"));
-    }
+    };
 
     if let Some(limit) = cache_limit {
         let dir = cache_dir.to_path_buf();
@@ -1546,7 +1789,7 @@ async fn prepare_audio_track(
         tokio::task::spawn_blocking(move || prune_cache_dir(&dir, &keep, limit));
     }
 
-    Ok((local_track, final_path))
+    Ok((local_track, AudioSource::File(final_path)))
 }
 
 fn prune_cache_dir(dir: &Path, keep: &Path, limit: u64) {
@@ -1558,6 +1801,12 @@ fn prune_cache_dir(dir: &Path, keep: &Path, limit: u64) {
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
+            continue;
+        }
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("part" | "stage")
+        ) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -1581,6 +1830,64 @@ fn prune_cache_dir(dir: &Path, keep: &Path, limit: u64) {
             total = total.saturating_sub(len);
         }
     }
+}
+
+fn open_file_decoder(path: &Path) -> io::Result<Decoder<DecodedInput>> {
+    let f = File::open(path)?;
+    let byte_len = f.metadata()?.len();
+    let mut builder = Decoder::builder()
+        .with_data(DecodedInput::File(BufReader::new(f)))
+        .with_byte_len(byte_len)
+        .with_seekable(true)
+        .with_gapless(true);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        builder = builder.with_hint(ext);
+    }
+    builder.build().map_err(io::Error::other)
+}
+
+fn open_progressive_decoder(
+    reader: ProgressiveAudioReader,
+    seekable: bool,
+) -> io::Result<Decoder<DecodedInput>> {
+    let total_len = reader.total_len();
+    let mut builder = Decoder::builder()
+        .with_data(DecodedInput::Progressive(BufReader::new(reader)))
+        .with_hint("m4a")
+        .with_mime_type("audio/mp4")
+        .with_gapless(true)
+        .with_seekable(seekable);
+    if seekable && let Some(len) = total_len {
+        builder = builder.with_byte_len(len);
+    }
+    builder.build().map_err(io::Error::other)
+}
+
+fn has_interrupting_feeder_cmd(ctl: &FeederControl, generation: u64) -> bool {
+    if ctl.generation.load(Ordering::SeqCst) != generation || ctl.shutdown.load(Ordering::SeqCst) {
+        return true;
+    }
+    let inbox = ctl.inbox.lock().unwrap_or_else(|p| p.into_inner());
+    inbox.iter().any(|cmd| {
+        matches!(
+            cmd,
+            FeederCmd::Shutdown
+                | FeederCmd::Stop
+                | FeederCmd::PlaySource { .. }
+                | FeederCmd::Seek { .. }
+        )
+    })
+}
+
+fn seek_target_clamped(decoder: &Decoder<DecodedInput>, position_ms: u32) -> Duration {
+    let target = Duration::from_millis(u64::from(position_ms));
+    if let Some(total) = decoder.total_duration()
+        && target >= total
+        && total > Duration::from_millis(500)
+    {
+        return total - Duration::from_millis(500);
+    }
+    target
 }
 
 fn spawn_audio_feeder(
@@ -1634,10 +1941,20 @@ fn spawn_audio_feeder(
 
             struct ActiveDecoder {
                 generation: u64,
-                decoder: Decoder<BufReader<File>>,
+                decoder: Decoder<DecodedInput>,
                 channels: u16,
                 resampler: Option<Resampler>,
                 playing: bool,
+                is_seekable: bool,
+                file_path: Option<PathBuf>,
+                progressive: Option<ProgressiveAudioReader>,
+            }
+
+            struct OpenedSource {
+                decoder: Decoder<DecodedInput>,
+                is_seekable: bool,
+                file_path: Option<PathBuf>,
+                progressive: Option<ProgressiveAudioReader>,
             }
 
             let mut active: Option<ActiveDecoder> = None;
@@ -1676,25 +1993,74 @@ fn spawn_audio_feeder(
                                 let _ = tapped.start();
                             }
                         }
-                        FeederCmd::PlayFile {
+                        FeederCmd::PlaySource {
                             generation,
-                            path,
+                            source,
                             start_ms,
                             play,
                         } => {
                             if ctl.generation.load(Ordering::SeqCst) != generation {
                                 continue;
                             }
-                            match File::open(&path).and_then(|f| {
-                                Decoder::new(BufReader::new(f)).map_err(std::io::Error::other)
-                            }) {
-                                Ok(mut dec) => {
-                                    if start_ms > 0 {
-                                        let _ = dec
-                                            .try_seek(Duration::from_millis(u64::from(start_ms)));
+                            let opened: io::Result<OpenedSource> = match source {
+                                AudioSource::File(path) => {
+                                    open_file_decoder(&path).map(|decoder| OpenedSource {
+                                        decoder,
+                                        is_seekable: true,
+                                        file_path: Some(path),
+                                        progressive: None,
+                                    })
+                                }
+                                AudioSource::Progressive(reader) => {
+                                    let reopen_for_initial_seek = if start_ms > 0 {
+                                        let finished = reader.wait_until_finished_or(|| {
+                                            has_interrupting_feeder_cmd(&ctl, generation)
+                                        });
+                                        if has_interrupting_feeder_cmd(&ctl, generation) {
+                                            continue;
+                                        }
+                                        finished
+                                    } else {
+                                        false
+                                    };
+                                    if let Some(readable) = (reopen_for_initial_seek
+                                        || reader.is_finished())
+                                    .then(|| reader.readable_path().map(Path::to_path_buf))
+                                    .flatten()
+                                    {
+                                        open_file_decoder(&readable).map(|decoder| OpenedSource {
+                                            decoder,
+                                            is_seekable: true,
+                                            file_path: Some(readable),
+                                            progressive: None,
+                                        })
+                                    } else {
+                                        let progressive = reader.reopen().ok();
+                                        let is_seekable =
+                                            start_ms > 0 && reader.total_len().is_some();
+                                        open_progressive_decoder(reader, is_seekable).map(
+                                            |decoder| OpenedSource {
+                                                decoder,
+                                                is_seekable,
+                                                file_path: None,
+                                                progressive,
+                                            },
+                                        )
                                     }
-                                    let src_rate = dec.sample_rate();
-                                    let channels = dec.channels();
+                                }
+                            };
+                            match opened {
+                                Ok(mut opened) => {
+                                    if start_ms > 0 {
+                                        let target = seek_target_clamped(&opened.decoder, start_ms);
+                                        if let Err(err) = opened.decoder.try_seek(target) {
+                                            log::warn!(
+                                                "Initial seek to {start_ms}ms failed: {err}"
+                                            );
+                                        }
+                                    }
+                                    let src_rate = opened.decoder.sample_rate();
+                                    let channels = opened.decoder.channels();
                                     let resampler = Resampler::new(
                                         src_rate,
                                         SAMPLE_RATE,
@@ -1707,18 +2073,83 @@ fn spawn_audio_feeder(
                                     }
                                     active = Some(ActiveDecoder {
                                         generation,
-                                        decoder: dec,
+                                        decoder: opened.decoder,
                                         channels,
                                         resampler,
                                         playing: play,
+                                        is_seekable: opened.is_seekable,
+                                        file_path: opened.file_path,
+                                        progressive: opened.progressive,
                                     });
                                 }
                                 Err(err) => {
                                     active = None;
                                     let _ = msg_tx.send(EngineMsg::TrackError {
                                         generation,
-                                        message: format!("Failed to open audio file: {err}"),
+                                        message: format!("Failed to open audio source: {err}"),
                                     });
+                                }
+                            }
+                        }
+                        FeederCmd::Seek {
+                            generation,
+                            position_ms,
+                            play,
+                        } => {
+                            if ctl.generation.load(Ordering::SeqCst) != generation {
+                                continue;
+                            }
+                            if let Some(act) = &mut active
+                                && act.generation == generation
+                            {
+                                let _ = tapped.stop();
+                                if !act.is_seekable
+                                    && let Some(prog) = act.progressive.as_ref()
+                                {
+                                    if prog.readable_path().is_none() && !prog.is_finished() {
+                                        let _ = prog.wait_until_finished_or(|| {
+                                            has_interrupting_feeder_cmd(&ctl, generation)
+                                        });
+                                        if has_interrupting_feeder_cmd(&ctl, generation) {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(readable) =
+                                        prog.readable_path().map(Path::to_path_buf)
+                                    {
+                                        if let Ok(dec) = open_file_decoder(&readable) {
+                                            act.decoder = dec;
+                                            act.is_seekable = true;
+                                            act.file_path = Some(readable);
+                                            act.progressive = None;
+                                        }
+                                    } else if let Ok(reopened) = prog.reopen()
+                                        && reopened.total_len().is_some()
+                                        && let Ok(dec) = open_progressive_decoder(reopened, true)
+                                    {
+                                        act.decoder = dec;
+                                        act.is_seekable = true;
+                                        act.progressive = None;
+                                    }
+                                }
+
+                                let target = seek_target_clamped(&act.decoder, position_ms);
+                                if let Err(err) = act.decoder.try_seek(target) {
+                                    log::warn!("In-place seek to {position_ms}ms failed: {err}");
+                                    // Re-open the underlying file cleanly so a failed seek never leaves
+                                    // the demuxer stranded at EOF and skips to the next track.
+                                    if let Some(path) = act.file_path.as_deref()
+                                        && let Ok(mut fresh) = open_file_decoder(path)
+                                    {
+                                        let _ = fresh.try_seek(target);
+                                        act.decoder = fresh;
+                                        act.is_seekable = true;
+                                    }
+                                }
+                                act.channels = act.decoder.channels();
+                                act.playing = play;
+                                if play {
+                                    let _ = tapped.start();
                                 }
                             }
                         }
@@ -1807,11 +2238,19 @@ fn spawn_audio_feeder(
 
                 if eof {
                     let track_gen = act.generation;
+                    let stream_err = act.progressive.as_ref().and_then(|p| p.error());
                     active = None;
                     let _ = tapped.stop();
-                    let _ = msg_tx.send(EngineMsg::TrackEnded {
-                        generation: track_gen,
-                    });
+                    if let Some(err) = stream_err {
+                        let _ = msg_tx.send(EngineMsg::TrackError {
+                            generation: track_gen,
+                            message: err,
+                        });
+                    } else {
+                        let _ = msg_tx.send(EngineMsg::TrackEnded {
+                            generation: track_gen,
+                        });
+                    }
                 }
             }
         });
@@ -1941,8 +2380,90 @@ mod tests {
         );
         assert_eq!(
             DownloadManager::new(extractor.data_dir()).path_for("abc"),
-            state_dir.join("downloads").join("abc.mp3")
+            state_dir.join("downloads").join("abc.m4a")
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_audio_path_prefers_m4a_over_legacy_mp3() {
+        let base = std::env::temp_dir().join(format!("resonix-cache-pref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create cache dir");
+
+        let mp3 = base.join("vid1.mp3");
+        std::fs::write(&mp3, b"old").expect("write mp3");
+        assert_eq!(
+            cached_audio_path(&base, "vid1").as_deref(),
+            Some(mp3.as_path())
+        );
+
+        let m4a = base.join("vid1.m4a");
+        std::fs::write(&m4a, b"new").expect("write m4a");
+        assert_eq!(
+            cached_audio_path(&base, "vid1").as_deref(),
+            Some(m4a.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn peek_next_uri_honors_manual_queue_and_repeat_context() {
+        let queue = Arc::new(Mutex::new(QueueState {
+            active_uris: vec!["spotify:track:a".into(), "spotify:track:b".into()],
+            cursor: 0,
+            ..Default::default()
+        }));
+        assert_eq!(
+            peek_next_uri(&queue, RepeatMode::Off).as_deref(),
+            Some("spotify:track:b")
+        );
+        queue.lock().unwrap().cursor = 1;
+        assert_eq!(peek_next_uri(&queue, RepeatMode::Off), None);
+        assert_eq!(
+            peek_next_uri(&queue, RepeatMode::Context).as_deref(),
+            Some("spotify:track:a")
+        );
+        queue
+            .lock()
+            .unwrap()
+            .manual_queue
+            .push_back("spotify:track:manual".into());
+        assert_eq!(
+            peek_next_uri(&queue, RepeatMode::Off).as_deref(),
+            Some("spotify:track:manual")
+        );
+    }
+
+    #[test]
+    fn open_file_decoder_supports_forward_and_backward_seek() {
+        let base = std::env::temp_dir().join(format!("resonix-seek-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let mp3_path = base.join("tone.mp3");
+
+        // 100 valid silent MPEG-1 Layer III 128 kbps / 44.1 kHz frames (~2.6s).
+        let mut frame = [0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        let mut mp3 = Vec::with_capacity(frame.len() * 100);
+        for _ in 0..100 {
+            mp3.extend_from_slice(&frame);
+        }
+        std::fs::write(&mp3_path, &mp3).expect("write test mp3");
+
+        let mut dec = open_file_decoder(&mp3_path).expect("open seekable mp3");
+        assert!(dec.next().is_some());
+        dec.try_seek(Duration::from_millis(1200))
+            .expect("forward seek succeeds");
+        assert!(dec.next().is_some());
+        dec.try_seek(Duration::from_millis(300))
+            .expect("backward seek succeeds");
+        assert!(dec.next().is_some());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

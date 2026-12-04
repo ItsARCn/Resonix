@@ -1866,6 +1866,17 @@ impl Drop for BusyGuard {
 
 type ExploreSections = Arc<std::sync::Mutex<Vec<(String, Vec<YtTrack>)>>>;
 
+async fn fetch_track_metadata(
+    innertube: &InnerTubeClient,
+    extractor: &Extractor,
+    vid: &str,
+) -> Result<YtTrack, crate::youtube::error::AppError> {
+    match innertube.metadata(vid).await {
+        Ok(track) => Ok(track),
+        Err(_) => extractor.metadata(vid).await,
+    }
+}
+
 struct Worker {
     dirs: AppDirs,
     engine_config: EngineConfig,
@@ -1908,7 +1919,11 @@ impl Worker {
         );
         let extractor = Arc::new(Extractor::new(&dirs.state));
         let innertube = Arc::new(InnerTubeClient::new());
-        let downloads = Arc::new(DownloadManager::new(&dirs.state));
+        let downloads = Arc::new(DownloadManager::with_context(
+            &dirs.state,
+            Some(Arc::clone(&innertube)),
+            Some(dirs.audio_cache_dir()),
+        ));
         let credentials = CredentialStore::new(dirs.clone());
         Self {
             dirs,
@@ -1972,6 +1987,7 @@ impl Worker {
             &self.engine_config,
             Arc::clone(&self.db),
             Arc::clone(&self.extractor),
+            Arc::clone(&self.innertube),
             Arc::clone(&self.explore_cache),
             self.engine_notify(),
         ) {
@@ -2048,6 +2064,7 @@ impl Worker {
                         &config,
                         Arc::clone(&self.db),
                         Arc::clone(&self.extractor),
+                        Arc::clone(&self.innertube),
                         Arc::clone(&self.explore_cache),
                         self.engine_notify(),
                     ) {
@@ -2413,6 +2430,7 @@ impl Worker {
                     let downloads = Arc::clone(&self.downloads);
                     let db = Arc::clone(&self.db);
                     let extractor = Arc::clone(&self.extractor);
+                    let innertube = Arc::clone(&self.innertube);
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::spawn(async move {
@@ -2431,7 +2449,9 @@ impl Worker {
                                     ordered_tracks.push(t);
                                 } else if let Ok(Some(t)) = db.get_track_by_id(vid) {
                                     ordered_tracks.push(t);
-                                } else if let Ok(t) = extractor.metadata(vid).await {
+                                } else if let Ok(t) =
+                                    fetch_track_metadata(&innertube, &extractor, vid).await
+                                {
                                     let _ = db.upsert_tracks(std::slice::from_ref(&t));
                                     ordered_tracks.push(t);
                                 }
@@ -2583,14 +2603,18 @@ impl Worker {
                                         let thumb = t.thumbnail.clone();
                                         Ok((vec![t], thumb))
                                     }
-                                    None => match extractor.metadata(&vid).await {
-                                        Ok(t) => {
-                                            let _ = db.upsert_tracks(std::slice::from_ref(&t));
-                                            let thumb = t.thumbnail.clone();
-                                            Ok((vec![t], thumb))
+                                    None => {
+                                        match fetch_track_metadata(&innertube, &extractor, &vid)
+                                            .await
+                                        {
+                                            Ok(t) => {
+                                                let _ = db.upsert_tracks(std::slice::from_ref(&t));
+                                                let thumb = t.thumbnail.clone();
+                                                Ok((vec![t], thumb))
+                                            }
+                                            Err(e) => Err(e.to_string()),
                                         }
-                                        Err(e) => Err(e.to_string()),
-                                    },
+                                    }
                                 }
                             }
                         } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
@@ -2652,14 +2676,16 @@ impl Worker {
                                     let thumb = t.thumbnail.clone();
                                     Ok((vec![t], thumb))
                                 }
-                                None => match extractor.metadata(vid).await {
-                                    Ok(t) => {
-                                        let _ = db.upsert_tracks(std::slice::from_ref(&t));
-                                        let thumb = t.thumbnail.clone();
-                                        Ok((vec![t], thumb))
+                                None => {
+                                    match fetch_track_metadata(&innertube, &extractor, vid).await {
+                                        Ok(t) => {
+                                            let _ = db.upsert_tracks(std::slice::from_ref(&t));
+                                            let thumb = t.thumbnail.clone();
+                                            Ok((vec![t], thumb))
+                                        }
+                                        Err(e) => Err(e.to_string()),
                                     }
-                                    Err(e) => Err(e.to_string()),
-                                },
+                                }
                             }
                         } else {
                             Ok((Vec::new(), String::new()))
@@ -3726,7 +3752,7 @@ impl Worker {
                     let existing = db.get_track_by_id(&id).ok().flatten();
                     let res = match existing {
                         Some(t) => Ok(to_spotify_track(&t)),
-                        None => match extractor.metadata(&id).await {
+                        None => match fetch_track_metadata(&innertube, &extractor, &id).await {
                             Ok(t) => {
                                 let _ = db.upsert_tracks(std::slice::from_ref(&t));
                                 Ok(to_spotify_track(&t))
@@ -3879,9 +3905,12 @@ impl Worker {
                                 .flatten();
                         let track = match cached {
                             Some(t) => Some(t),
-                            None => extractor.metadata(&vid).await.ok().inspect(|t| {
-                                let _ = db.upsert_tracks(std::slice::from_ref(t));
-                            }),
+                            None => fetch_track_metadata(&innertube, &extractor, &vid)
+                                .await
+                                .ok()
+                                .inspect(|t| {
+                                    let _ = db.upsert_tracks(std::slice::from_ref(t));
+                                }),
                         };
                         track
                             .and_then(|t| to_spotify_track(&t).album)

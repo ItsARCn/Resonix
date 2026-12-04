@@ -10,6 +10,7 @@ pub mod importer;
 pub mod innertube;
 pub mod models;
 pub mod process;
+pub mod stream_cache;
 pub mod tools;
 pub mod ytdlp;
 

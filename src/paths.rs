@@ -200,6 +200,12 @@ impl AppDirs {
         self.cache.join("audio")
     }
 
+    /// Permanent user-saved offline downloads, kept separate from the auto-purged
+    /// playback cache so cache limits and Clear audio never remove them.
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.state.join("downloads")
+    }
+
     pub fn art_cache_dir(&self) -> PathBuf {
         self.cache.join("art")
     }

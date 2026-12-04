@@ -238,15 +238,58 @@ fn needs_managed_install(has_override: bool, source: &str) -> bool {
 }
 
 /// Startup & manual orchestration:
-/// - When `manual == false`: installs Resonix-managed `yt-dlp` and `ffmpeg`
-///   concurrently on managed platforms whenever either is not yet managed, and
-///   runs a silent 3-day SHA-256 check when `yt-dlp` is already installed.
+/// - When `manual == false`: never forces first-run downloads of `yt-dlp` or
+///   `ffmpeg` (InnerTube handles primary streaming & downloads natively in Rust);
+///   if a managed `yt-dlp` is already installed, silently runs the 3-day SHA-256
+///   update check.
 /// - When `manual == true`: checks/updates managed `yt-dlp` and installs/repairs
-///   managed `ffmpeg` if needed, reporting progress throughout.
+///   managed `ffmpeg` if requested, reporting progress throughout.
 pub async fn sync_tools(
     data_dir: &Path,
     proxy: &ProxyConfig,
     manual: bool,
+    on_progress: impl FnMut(ToolSetupState) + Send,
+) -> Result<(ToolsSnapshot, bool), String> {
+    sync_tools_inner(data_dir, proxy, manual, manual, on_progress).await
+}
+
+/// Ensures `yt-dlp` is available only when an InnerTube fallback path actually needs it.
+pub async fn ensure_ytdlp_for_fallback(data_dir: &Path) -> Result<(), String> {
+    wait_if_installing().await?;
+    let status = probe_status(data_dir).await;
+    if status.ytdlp_source != "missing" || !status.managed_capable {
+        return Ok(());
+    }
+    sync_tools_inner(data_dir, &ProxyConfig::default(), true, false, |_| {})
+        .await
+        .map(|_| ())
+}
+
+fn startup_or_manual_targets(
+    manual: bool,
+    include_ffmpeg: bool,
+    initial: &ToolsSnapshot,
+) -> (bool, bool, bool) {
+    let has_ytdlp_override = env_override().is_some();
+    let has_ffmpeg_override = ffmpeg_env_override().is_some();
+    if manual {
+        let need_ytdlp = needs_managed_install(has_ytdlp_override, &initial.ytdlp_source);
+        let need_ffmpeg =
+            include_ffmpeg && needs_managed_install(has_ffmpeg_override, &initial.ffmpeg_source);
+        let check_ytdlp = !has_ytdlp_override;
+        (need_ytdlp, need_ffmpeg, check_ytdlp)
+    } else {
+        // Automatic startup only refreshes an already-managed yt-dlp binary every 3 days.
+        let check_ytdlp = !has_ytdlp_override && initial.ytdlp_source == "managed";
+        (false, false, check_ytdlp)
+    }
+}
+
+async fn sync_tools_inner(
+    data_dir: &Path,
+    proxy: &ProxyConfig,
+    manual: bool,
+    include_ffmpeg: bool,
     mut on_progress: impl FnMut(ToolSetupState) + Send,
 ) -> Result<(ToolsSnapshot, bool), String> {
     let _guard = sync_mutex().lock().await;
@@ -257,10 +300,17 @@ pub async fn sync_tools(
         return Ok((initial, false));
     }
 
-    let need_ytdlp_install = needs_managed_install(env_override().is_some(), &initial.ytdlp_source);
-    let need_ffmpeg_install =
-        needs_managed_install(ffmpeg_env_override().is_some(), &initial.ffmpeg_source);
+    let (need_ytdlp_install, need_ffmpeg_install, check_ytdlp) =
+        startup_or_manual_targets(manual, include_ffmpeg, &initial);
     let is_initial_setup = need_ytdlp_install || need_ffmpeg_install;
+
+    if !need_ytdlp_install
+        && !need_ffmpeg_install
+        && !(check_ytdlp && (manual || ytdlp_check_due(data_dir)))
+    {
+        set_last_setup_error(None);
+        return Ok((initial, false));
+    }
 
     let _gate = if is_initial_setup {
         Some(InitialInstallGuard::acquire())
@@ -326,7 +376,7 @@ pub async fn sync_tools(
         }
         updated_any = true;
     } else {
-        if env_override().is_none() {
+        if check_ytdlp {
             if need_ytdlp_install {
                 match install_or_update_ytdlp(data_dir, &client, true, &mut on_progress).await {
                     Ok((_, changed)) => updated_any |= changed,
@@ -1314,6 +1364,34 @@ mod tests {
         assert!(!needs_managed_install(false, "managed"));
         assert!(!needs_managed_install(true, "system"));
         assert!(!needs_managed_install(true, "missing"));
+    }
+
+    #[test]
+    fn startup_targets_skip_uninstalled_tools() {
+        let missing = ToolsSnapshot {
+            managed_capable: true,
+            ytdlp_source: "missing".into(),
+            ffmpeg_source: "missing".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_or_manual_targets(false, false, &missing),
+            (false, false, false)
+        );
+        assert_eq!(
+            startup_or_manual_targets(true, false, &missing),
+            (true, false, true)
+        );
+        let managed = ToolsSnapshot {
+            managed_capable: true,
+            ytdlp_source: "managed".into(),
+            ffmpeg_source: "missing".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_or_manual_targets(false, false, &managed),
+            (false, false, true)
+        );
     }
 
     #[test]
