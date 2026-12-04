@@ -645,6 +645,8 @@ pub(crate) fn run() -> eframe::Result<()> {
         #[cfg(feature = "demo")]
         let creator_shot = shot.clone();
         let mini = lease.peek(MiniWindow::wanted);
+        #[cfg(windows)]
+        let custom_frame = mini.is_none() && !main_window_decorated(fastframe_titlebar::enabled());
         let geometry = lease.peek(main_geometry);
         let locale = lease.peek(|app| app.locale);
         #[cfg(feature = "demo")]
@@ -666,8 +668,6 @@ pub(crate) fn run() -> eframe::Result<()> {
         let options = profile_options(options, window_file.clone());
         #[cfg(windows)]
         let thumbbar_enabled = desktop_surfaces && options.viewport.taskbar != Some(false);
-        #[cfg(windows)]
-        let custom_frame = mini.is_none() && !main_window_decorated(fastframe_titlebar::enabled());
         #[cfg(target_os = "linux")]
         let hide_from_taskbar = options.viewport.taskbar == Some(false);
         // Without the wgpu feature OpenGL is the only renderer, so there is
@@ -726,19 +726,16 @@ pub(crate) fn run() -> eframe::Result<()> {
             }
             app.attach(&cc.egui_ctx);
             #[cfg(windows)]
-            if custom_frame && let Ok(handle) = cc.window_handle() {
-                // Keep custom-titlebar frames clear of WS_CAPTION's OpenGL
-                // presentation offset and clamp maximized bounds to rcWork.
-                unsafe { resonix::window::attach_undecorated_frame(handle.as_raw()) };
-            }
-            #[cfg(windows)]
             let thumbbar = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let win_handle = cc.window_handle().ok().map(|handle| handle.as_raw());
+                if custom_frame && let Some(raw) = win_handle {
+                    // Keep custom-titlebar frames clear of WS_CAPTION's OpenGL
+                    // presentation offset and clamp maximized bounds to rcWork.
+                    unsafe { resonix::window::attach_undecorated_frame(raw) };
+                }
                 let mut toolbar = resonix::thumbbar::ThumbBar::new();
-                if thumbbar_enabled
-                    && let Ok(handle) = cc.window_handle()
-                    && let RawWindowHandle::Win32(window) = handle.as_raw()
-                {
+                if thumbbar_enabled && let Some(RawWindowHandle::Win32(window)) = win_handle {
                     let wake = creator_waker.clone();
                     // The shell and toolbar share this window's thread
                     // and lifetime; the toolbar is detached on shell
