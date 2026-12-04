@@ -911,6 +911,7 @@ pub struct App {
     last_update_check: Option<Instant>,
     pub update_checking: bool,
     pub show_update: bool,
+    pub update_dismissed_version: Option<String>,
     pub tools_status: crate::model::ToolsSnapshot,
     pub tool_setup: crate::model::ToolSetupState,
     tools_boot_checked: bool,
@@ -1544,6 +1545,7 @@ impl App {
             last_update_check: None,
             update_checking: false,
             show_update: false,
+            update_dismissed_version: None,
             tools_status: crate::model::ToolsSnapshot::default(),
             tool_setup: crate::model::ToolSetupState::default(),
             tools_boot_checked: false,
@@ -3227,6 +3229,8 @@ impl App {
                     self.update_checking = false;
                     match result {
                         Ok(Some(notice)) => {
+                            let dismissed = self.update_dismissed_version.as_deref()
+                                == Some(notice.version.as_str());
                             if manual || self.update.as_ref() != Some(&notice) {
                                 self.toast(
                                     // Translators: {version} is a version number such as 1.4.0.
@@ -3234,12 +3238,17 @@ impl App {
                                         .replace("{version}", &notice.version.to_string()),
                                 );
                             }
+                            if manual || !dismissed {
+                                self.show_update = true;
+                            }
                             // Whether it can be downloaded follows in
                             // UpdateSupport, from the same check.
                             self.update = Some(notice);
                         }
                         Ok(None) => {
                             self.update = None;
+                            self.update_dismissed_version = None;
+                            self.show_update = false;
                             if manual {
                                 self.toast(gettext(self.locale, "Resonix is up to date"));
                             } else {
@@ -13828,7 +13837,19 @@ impl App {
                     self.backend.send(Command::DiscoverReceivers);
                 }
             }
-            Action::CheckForUpdates => self.check_for_updates(true),
+            Action::CheckForUpdates => {
+                self.update_dismissed_version = None;
+                if self.update.is_some()
+                    && !matches!(
+                        self.update_download,
+                        crate::updates::DownloadState::Idle
+                            | crate::updates::DownloadState::Failed(_)
+                    )
+                {
+                    self.show_update = true;
+                }
+                self.check_for_updates(true);
+            }
             Action::SyncTools { manual } => {
                 if !matches!(self.tool_setup, crate::model::ToolSetupState::Active { .. }) {
                     if manual {
@@ -13848,6 +13869,12 @@ impl App {
                 // install it; one that didn't (a demo badge) checks again.
                 if self.update_support.is_none() {
                     self.check_for_updates(false);
+                }
+            }
+            Action::DismissUpdate => {
+                self.show_update = false;
+                if let Some(release) = &self.update {
+                    self.update_dismissed_version = Some(release.version.clone());
                 }
             }
             Action::DownloadUpdate => {
@@ -29815,23 +29842,37 @@ mod tests {
     }
 
     #[test]
-    fn update_checks_leave_the_popup_closed_until_requested() {
-        for manual in [false, true] {
-            let mut app = headless_app();
-            app.handle_backend_events(vec![Event::UpdateChecked {
-                manual,
-                result: Ok(Some(crate::updates::Release {
-                    version: "1.2.3".into(),
-                    url: "https://github.com/ItsARCn/Resonix/releases/tag/v1.2.3".into(),
-                })),
-            }]);
-            let ctx = egui::Context::default();
-            app.apply_actions(&ctx);
-            assert!(app.update.is_some());
-            assert!(!app.show_update);
-            app.apply(Action::ShowUpdate, &ctx);
-            assert!(app.show_update);
-        }
+    fn update_checks_open_the_popup_until_dismissed_with_later() {
+        let mut app = headless_app();
+        let release = crate::updates::Release {
+            version: "1.2.3".into(),
+            url: "https://github.com/ItsARCn/Resonix/releases/tag/v1.2.3".into(),
+        };
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: false,
+            result: Ok(Some(release.clone())),
+        }]);
+        let ctx = egui::Context::default();
+        app.apply_actions(&ctx);
+        assert!(app.update.is_some());
+        assert!(app.show_update);
+
+        // Clicking Later hides the popup and suppresses re-opening for the
+        // same release on subsequent automatic background checks.
+        app.apply(Action::DismissUpdate, &ctx);
+        assert!(!app.show_update);
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: false,
+            result: Ok(Some(release.clone())),
+        }]);
+        assert!(!app.show_update);
+
+        // Manual check or a newer release opens the popup again.
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: true,
+            result: Ok(Some(release)),
+        }]);
+        assert!(app.show_update);
     }
 
     /// A release that turns out not to sign this copy's download is out all

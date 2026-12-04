@@ -19,7 +19,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     let locale = app.locale;
     let title = gettext(locale, "Update Resonix");
-    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let mut close = false;
     let frame = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
@@ -221,24 +221,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
+                ui.add(egui::Hyperlink::from_label_and_url(
+                    RichText::new(release_link)
+                        .font(theme::medium(13.0))
+                        .color(palette.secondary),
+                    &release_url,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let has_action = action.is_some();
                     if let Some((label, action)) = action
                         && theme::pill_button(ui, &palette, &label, true).clicked()
                     {
                         app.actions.push(action);
                     }
-                    ui.add_space(8.0);
-                    ui.add(egui::Hyperlink::from_label_and_url(
-                        RichText::new(release_link)
-                            .font(theme::medium(13.0))
-                            .color(palette.secondary),
-                        &release_url,
-                    ));
+                    if !matches!(app.update_download, DownloadState::Installing) {
+                        if has_action {
+                            ui.add_space(8.0);
+                        }
+                        if theme::pill_button(ui, &palette, "Later", false).clicked() {
+                            close = true;
+                        }
+                    }
                 });
             });
         });
     if close {
-        app.show_update = false;
+        app.actions.push(Action::DismissUpdate);
     }
 }
 

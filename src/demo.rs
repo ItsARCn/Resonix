@@ -4133,6 +4133,46 @@ mod tests {
     }
 
     #[test]
+    fn update_popup_stays_open_on_escape_and_closes_on_later() {
+        use crate::updates::{Installation, Kind};
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("update-later");
+        app.update = Some(crate::updates::Release {
+            version: "9.9.9".into(),
+            url: "https://example.invalid/release".into(),
+        });
+        app.update_support = Some(Ok(Installation {
+            executable: std::path::PathBuf::from("/test/resonix"),
+            kind: Kind::Portable,
+        }));
+        app.show_update = true;
+        accessible_frame(&ctx, &mut app, vec![]);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.show_update, "Escape must not hide the update popup");
+
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let later = accessible_node(&tree, "Later", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(later, AccessibleAction::Click, None)],
+        );
+        assert!(!app.show_update);
+        assert_eq!(app.update_dismissed_version.as_deref(), Some("9.9.9"));
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn the_cross_on_a_recent_search_forgets_only_that_query() {
         use egui::accesskit::{Action as AccessibleAction, Role};
         let (ctx, mut app) = accessible_app("search-history");

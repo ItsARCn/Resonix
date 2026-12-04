@@ -1443,6 +1443,7 @@ pub enum Action {
         manual: bool,
     },
     ShowUpdate,
+    DismissUpdate,
     DownloadUpdate,
     InstallUpdate,
     SettingsChanged,
