@@ -13,5 +13,5 @@ docs/.bundle/
 /.cache/
 
 /dist/
-/sunder/
+/reference/
 /change_endpoint.md
