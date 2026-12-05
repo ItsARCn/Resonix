@@ -1211,8 +1211,24 @@ fn extract_continuation(root: &Value) -> Option<String> {
     from_shelf.map(str::to_string)
 }
 
+pub fn is_music_only_shelf(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    !lower.contains("podcast")
+        && !lower.contains("episode")
+        && !lower.contains("shows for you")
+        && !lower.contains("music video")
+        && !lower.contains("videos for you")
+        && !lower.contains("live performance")
+        && !lower.contains("listen together")
+        && !lower.contains("heard in shorts")
+        && !lower.contains("long listen")
+        && !lower.contains("audiobook")
+        && !lower.contains("radio show")
+}
+
 pub fn parse_explore_response(root: &Value) -> YtmExploreFeed {
     let mut feed = YtmExploreFeed::default();
+    let mut seen_playlists = HashSet::new();
     let Some(sections) = root
         .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
         .and_then(Value::as_array)
@@ -1227,13 +1243,20 @@ pub fn parse_explore_response(root: &Value) -> YtmExploreFeed {
                 .and_then(|v| runs_text(Some(v)))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "YouTube Music".to_string());
+            if !is_music_only_shelf(&title) {
+                continue;
+            }
             let mut tracks = Vec::new();
             if let Some(items) = carousel.get("contents").and_then(Value::as_array) {
                 for item in items {
                     if let Some(two_row) = item.get("musicTwoRowItemRenderer") {
                         match parse_two_row_item(two_row, None) {
                             Some(TwoRowKind::Track(t)) => tracks.push(t),
-                            Some(TwoRowKind::Playlist(pl)) => feed.playlists.push(pl),
+                            Some(TwoRowKind::Playlist(pl))
+                                if seen_playlists.insert(pl.id.clone()) =>
+                            {
+                                feed.playlists.push(pl);
+                            }
                             _ => {}
                         }
                     } else if let Some(row) = item.get("musicResponsiveListItemRenderer")
@@ -1250,6 +1273,9 @@ pub fn parse_explore_response(root: &Value) -> YtmExploreFeed {
             let title = runs_text(shelf.get("title"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Songs".to_string());
+            if !is_music_only_shelf(&title) {
+                continue;
+            }
             let mut tracks = Vec::new();
             if let Some(items) = shelf.get("contents").and_then(Value::as_array) {
                 for item in items {
@@ -2265,5 +2291,127 @@ mod tests {
             Some("CgtPWm1VaU51QXgtdyjSlMzYBjIKCgJJThIEGgAgYg%3D")
         );
         assert!(extract_visitor_data(r#"["short"]"#).is_none());
+    }
+
+    #[test]
+    fn explore_parser_keeps_music_shelves_and_skips_videos_and_podcasts() {
+        assert!(is_music_only_shelf("Song mixes"));
+        assert!(is_music_only_shelf("India's biggest hits"));
+        assert!(is_music_only_shelf("Trending community playlists"));
+        assert!(!is_music_only_shelf("Shows for you"));
+        assert!(!is_music_only_shelf("Music videos for you"));
+        assert!(!is_music_only_shelf("Listen together"));
+        assert!(!is_music_only_shelf("Live performances"));
+        assert!(!is_music_only_shelf("Heard in Shorts"));
+        assert!(!is_music_only_shelf("Long listens"));
+        assert!(!is_music_only_shelf("Podcasts"));
+
+        let playlist_card = |id: &str, title: &str| {
+            json!({
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": title }] },
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": id,
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": {
+                                    "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                }
+                            }
+                        }
+                    },
+                    "subtitle": { "runs": [{ "text": "Playlist" }] },
+                    "thumbnailRenderer": {
+                        "musicThumbnailRenderer": {
+                            "thumbnail": { "thumbnails": [{ "url": "https://img.example.com/p.jpg" }] }
+                        }
+                    }
+                }
+            })
+        };
+
+        let track_row = |vid: &str, title: &str| {
+            json!({
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": vid },
+                    "flexColumns": [
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": { "runs": [{ "text": title }] }
+                            }
+                        },
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": { "runs": [{ "text": "Artist" }] }
+                            }
+                        }
+                    ]
+                }
+            })
+        };
+
+        let root = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Shows for you" }] }
+                                                    }
+                                                },
+                                                "contents": [playlist_card("VLpodcast", "Bad Show")]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "India's biggest hits" }] }
+                                                    }
+                                                },
+                                                "contents": [playlist_card("VLhits", "Uncut Bollywood")]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Music videos for you" }] }
+                                                    }
+                                                },
+                                                "contents": [track_row("vid_bad", "Live Video")]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Song mixes" }] }
+                                                    }
+                                                },
+                                                "contents": [track_row("vid_good", "Midnight Track")]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let feed = parse_explore_response(&root);
+        assert_eq!(feed.playlists.len(), 1);
+        assert_eq!(feed.playlists[0].id, "hits");
+        assert_eq!(feed.sections.len(), 1);
+        assert_eq!(feed.sections[0].0, "Song mixes");
+        assert_eq!(feed.sections[0].1[0].id, "vid_good");
     }
 }

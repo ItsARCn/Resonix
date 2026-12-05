@@ -3097,7 +3097,7 @@ pub fn card(
     }
 }
 
-/// A horizontal shelf of cards with a title.
+/// A horizontal shelf of cards with a title and `<` / `>` scroll buttons.
 pub fn shelf(
     ui: &mut Ui,
     palette: &Palette,
@@ -3106,7 +3106,7 @@ pub fn shelf(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     ui.add_space(8.0);
-    theme::section_title(ui, palette, title);
+    shelf_header(ui, palette, id, title, false);
     shelf_cards(ui, id, add_contents);
 }
 
@@ -3120,18 +3120,86 @@ pub fn linked_shelf(
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
     ui.add_space(8.0);
-    let clicked = theme::link(ui, title, theme::bold(17.0), palette.text).clicked();
+    let clicked = shelf_header(ui, palette, id, title, true);
     shelf_cards(ui, id, add_contents);
     clicked
 }
 
+fn shelf_header(ui: &mut Ui, palette: &Palette, id: &str, title: &str, linked: bool) -> bool {
+    let mut title_clicked = false;
+    ui.horizontal(|ui| {
+        if linked {
+            title_clicked = theme::link(ui, title, theme::bold(17.0), palette.text).clicked();
+        } else {
+            theme::section_title(ui, palette, title);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(12.0);
+            let step_id = egui::Id::new(id).with("shelf-step");
+            if shelf_nav_button(ui, palette, Icon::ChevronRight, "Scroll right").clicked() {
+                ui.data_mut(|d| d.insert_temp(step_id, 380.0_f32));
+            }
+            ui.add_space(6.0);
+            if shelf_nav_button(ui, palette, Icon::ChevronLeft, "Scroll left").clicked() {
+                ui.data_mut(|d| d.insert_temp(step_id, -380.0_f32));
+            }
+        });
+    });
+    title_clicked
+}
+
+fn shelf_nav_button(ui: &mut Ui, palette: &Palette, icon: Icon, tooltip: &str) -> egui::Response {
+    let size = Vec2::splat(28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let active = response.is_pointer_button_down_on();
+        let fill = if active {
+            palette.surface_active
+        } else if hovered {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        let stroke_color = if hovered || active {
+            palette.accent
+        } else {
+            palette.outline
+        };
+        let icon_color = if hovered || active {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        ui.painter().circle(
+            rect.center(),
+            rect.width() * 0.5,
+            fill,
+            Stroke::new(1.0, stroke_color),
+        );
+        theme::paint_icon(ui, icon, rect, 14.0, icon_color);
+    }
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn shelf_cards(ui: &mut Ui, id: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
+    let step_id = egui::Id::new(id).with("shelf-step");
+    let step = ui
+        .data_mut(|d| d.remove_temp::<f32>(step_id))
+        .unwrap_or(0.0);
     crate::autoscroll::show(
         ui,
-        egui::ScrollArea::horizontal().id_salt(id),
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden),
         egui::Vec2b::new(true, false),
         |ui| {
+            if step.abs() > 0.5 {
+                ui.scroll_with_delta(vec2(-step, 0.0));
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_GAP / 2.0;
                 add_contents(ui);

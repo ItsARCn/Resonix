@@ -8849,6 +8849,21 @@ impl App {
                     self.home_answered(changed);
                 }
             }
+            ApiResponse::HomeMood {
+                generation,
+                tracks,
+                playlists,
+            } => {
+                if generation != self.home.mood_generation {
+                    return;
+                }
+                if let Ok(items) = &tracks {
+                    let uris: Vec<String> = items.iter().map(|t| t.uri.clone()).collect();
+                    self.request_contains(uris);
+                }
+                self.home.mood_tracks.refresh(tracks);
+                self.home.mood_playlists.refresh(playlists);
+            }
             ApiResponse::Downloads(result) => {
                 if let Ok(lib) = &result {
                     self.sync_downloaded_ids(&lib.all_track_ids);
@@ -13659,6 +13674,24 @@ impl App {
             }
             Action::SetSearchFilter(filter) => self.search.filter = filter,
             Action::SetTopPeriod(period) => self.set_top_period(period),
+            Action::SetHomeMood(mood) => {
+                if self.home.mood == mood {
+                    return;
+                }
+                self.home.mood = mood.clone();
+                self.home.mood_generation += 1;
+                if let Some(mood) = mood {
+                    self.home.mood_tracks = Loadable::Loading;
+                    self.home.mood_playlists = Loadable::Loading;
+                    self.backend.api(ApiRequest::HomeMood {
+                        mood,
+                        generation: self.home.mood_generation,
+                    });
+                } else {
+                    self.home.mood_tracks = Loadable::NotLoaded;
+                    self.home.mood_playlists = Loadable::NotLoaded;
+                }
+            }
             Action::FocusSearch => {
                 self.search.focus_requested = true;
                 if !matches!(self.page(), Page::Search) {

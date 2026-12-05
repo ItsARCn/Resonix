@@ -7721,8 +7721,31 @@ mod tests {
         uri: &str,
         labels: &[&str],
     ) {
-        view_frame(ctx, app, vec![], view);
-        let text = view_frame(ctx, app, vec![], view);
+        check_card_menu_sized(
+            app,
+            ctx,
+            view,
+            section,
+            title,
+            uri,
+            labels,
+            egui::vec2(1280.0, 2200.0),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_card_menu_sized(
+        app: &mut App,
+        ctx: &egui::Context,
+        view: fn(&mut App, &mut egui::Ui),
+        section: &str,
+        title: &str,
+        uri: &str,
+        labels: &[&str],
+        size: egui::Vec2,
+    ) {
+        view_frame_sized(ctx, app, vec![], view, size);
+        let text = view_frame_sized(ctx, app, vec![], view, size);
         let below = text
             .iter()
             .find(|(text, _)| text == section)
@@ -7740,17 +7763,18 @@ mod tests {
             .find(|(_, rect)| (rect.center().y - pos.y).abs() < 1.0 && rect.center().x < pos.x)
             .map(|(_, rect)| rect.center());
         app.actions.clear();
-        view_frame(
+        view_frame_sized(
             ctx,
             app,
             pointer_click(pos, egui::PointerButton::Secondary),
             view,
+            size,
         );
         // A hovered Play button must not change which item owns the open menu.
         if let Some(pos) = earlier_card {
-            view_frame(ctx, app, vec![egui::Event::PointerMoved(pos)], view);
+            view_frame_sized(ctx, app, vec![egui::Event::PointerMoved(pos)], view, size);
         }
-        let text = view_frame(ctx, app, vec![], view);
+        let text = view_frame_sized(ctx, app, vec![], view, size);
         // Drawing may request page metadata, independently of the menu gesture.
         app.actions
             .retain(|action| !matches!(action, Action::RequestPlayCounts(_)));
@@ -7768,11 +7792,12 @@ mod tests {
             .iter()
             .find(|(text, _)| text == "Copy link")
             .unwrap_or_else(|| panic!("{section}: no menu for {title}"));
-        view_frame(
+        view_frame_sized(
             ctx,
             app,
             pointer_click(copy.1.center(), egui::PointerButton::Primary),
             view,
+            size,
         );
         app.actions
             .retain(|action| !matches!(action, Action::RequestPlayCounts(_)));
@@ -8011,38 +8036,38 @@ mod tests {
     fn home_cards_open_item_menus() {
         for (section, title, uri, labels) in [
             (
-                crate::util::greeting(crate::i18n::Locale::English),
+                "Trending & playlists".to_string(),
+                top_mix(0).name,
+                top_mix(0).uri,
+                vec!["Add to Your Library"],
+            ),
+            (
+                "Made for you".to_string(),
                 playlist(1).name,
                 playlist(1).uri,
                 vec!["Edit details", "Delete"],
             ),
             (
-                crate::util::greeting(crate::i18n::Locale::English),
+                "Made for you".to_string(),
                 playlist(0).name,
                 playlist(0).uri,
                 vec!["Remove from Your Library"],
             ),
             (
-                "Made for you".into(),
-                playlist(0).name,
-                playlist(0).uri,
-                vec!["Remove from Your Library"],
-            ),
-            (
-                "Recently played".into(),
+                "Listen again".to_string(),
                 track(5).name,
                 track(5).uri,
                 vec!["Add to queue", "Add to playlist", "Go to song radio"],
             ),
             (
-                "Your top artists".into(),
+                "Your top artists".to_string(),
                 artist(1).name,
                 artist(1).uri,
                 vec!["Follow"],
             ),
         ] {
             let (ctx, mut app) = accessible_app(&format!("home-card-{section}-{title}"));
-            check_card_menu(
+            check_card_menu_sized(
                 &mut app,
                 &ctx,
                 crate::ui::home::show,
@@ -8050,42 +8075,51 @@ mod tests {
                 &title,
                 &uri,
                 &labels,
+                egui::vec2(1280.0, 2400.0),
             );
             app.backend.shutdown();
         }
     }
 
     #[test]
-    fn home_liked_songs_tile_keeps_its_primary_click_only() {
-        let (ctx, mut app) = accessible_app("home-liked-tile");
+    fn home_mood_bar_expands_chips_and_selects_mood() {
+        let (ctx, mut app) = accessible_app("home-mood-bar");
         let view = crate::ui::home::show;
         view_frame(&ctx, &mut app, vec![], view);
         let text = view_frame(&ctx, &mut app, vec![], view);
-        let pos = text
+        assert!(text.iter().any(|(label, _)| label == "All"));
+        assert!(!text.iter().any(|(label, _)| label == "Relax"));
+
+        let mood_pos = text
             .iter()
-            .find(|(text, _)| text == "Liked Songs")
-            .unwrap()
+            .find(|(label, _)| label == "Mood")
+            .expect("Mood pill on Home")
+            .1
+            .center();
+        view_frame(
+            &ctx,
+            &mut app,
+            pointer_click(mood_pos, egui::PointerButton::Primary),
+            view,
+        );
+        // Advance one more frame so animate_bool reveals the mood chips inside the bracket.
+        let text = view_frame(&ctx, &mut app, vec![], view);
+        let relax_pos = text
+            .iter()
+            .find(|(label, _)| label == "Relax")
+            .expect("Relax mood chip expands inside bracket")
             .1
             .center();
         app.actions.clear();
         view_frame(
             &ctx,
             &mut app,
-            pointer_click(pos, egui::PointerButton::Secondary),
-            view,
-        );
-        let text = view_frame(&ctx, &mut app, vec![], view);
-        assert!(app.actions.is_empty());
-        assert!(!text.iter().any(|(text, _)| text == "Copy link"));
-        view_frame(
-            &ctx,
-            &mut app,
-            pointer_click(pos, egui::PointerButton::Primary),
+            pointer_click(relax_pos, egui::PointerButton::Primary),
             view,
         );
         assert!(matches!(
             app.actions.as_slice(),
-            [Action::Open(Page::LikedSongs)]
+            [Action::SetHomeMood(Some(mood))] if mood == "Relax"
         ));
         app.backend.shutdown();
     }

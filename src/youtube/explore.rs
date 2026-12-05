@@ -4,12 +4,18 @@ use std::collections::{HashMap, HashSet};
 
 use super::db::SearchCache;
 use super::innertube::InnerTubeClient;
-use super::models::{ExploreSection, YtTrack};
+use super::models::{ExploreSection, YtTrack, YtmPlaylist};
 
 const RECENTLY_PLAYED_LIMIT: usize = 20;
 const EXPLORE_TRACK_LIMIT: usize = 24;
 const MAX_EXPLORE_QUERIES: usize = 6;
 const MAX_TRACKS_PER_ARTIST_IN_SECTION: usize = 3;
+
+#[derive(Clone, Default)]
+pub struct ExploreBundle {
+    pub sections: Vec<ExploreSection>,
+    pub playlists: Vec<YtmPlaylist>,
+}
 
 #[derive(Clone)]
 struct ExploreQuery {
@@ -23,12 +29,23 @@ pub async fn build_explore(
     db: &SearchCache,
     innertube: &InnerTubeClient,
 ) -> Result<Vec<ExploreSection>, String> {
+    build_explore_bundle(db, innertube)
+        .await
+        .map(|bundle| bundle.sections)
+}
+
+pub async fn build_explore_bundle(
+    db: &SearchCache,
+    innertube: &InnerTubeClient,
+) -> Result<ExploreBundle, String> {
     let listen_count = db.listen_count().unwrap_or(0);
     let mut sections: Vec<ExploreSection> = Vec::new();
+    let mut playlists: Vec<YtmPlaylist> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     if listen_count < 5 {
         if let Ok(home) = innertube.browse_home().await {
+            playlists = home.playlists;
             for (title, tracks) in home.sections {
                 let filtered = select_section_tracks(tracks, &mut seen_ids);
                 if !filtered.is_empty() {
@@ -42,7 +59,10 @@ pub async fn build_explore(
         }
 
         if sections.len() >= 3 {
-            return Ok(sections);
+            return Ok(ExploreBundle {
+                sections,
+                playlists,
+            });
         }
 
         let mut queries = starter_queries();
@@ -74,7 +94,10 @@ pub async fn build_explore(
                 });
             }
         }
-        return Ok(sections);
+        return Ok(ExploreBundle {
+            sections,
+            playlists,
+        });
     }
 
     let recent = db
@@ -138,6 +161,9 @@ pub async fn build_explore(
     }
 
     for (seed, tracks) in queries.into_iter().zip(results) {
+        if sections.len() >= 6 {
+            break;
+        }
         let filtered = select_section_tracks(tracks, &mut seen_ids);
         if !filtered.is_empty() {
             let _ = db.upsert_tracks(&filtered);
@@ -149,8 +175,9 @@ pub async fn build_explore(
     }
 
     if let Ok(home) = home_res {
+        playlists = home.playlists;
         for (title, tracks) in home.sections {
-            if sections.len() >= 8 {
+            if sections.len() >= 12 {
                 break;
             }
             let filtered = select_section_tracks(tracks, &mut seen_ids);
@@ -164,7 +191,10 @@ pub async fn build_explore(
         }
     }
 
-    Ok(sections)
+    Ok(ExploreBundle {
+        sections,
+        playlists,
+    })
 }
 
 fn starter_queries() -> Vec<ExploreQuery> {

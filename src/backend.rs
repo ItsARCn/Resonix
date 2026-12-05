@@ -111,6 +111,10 @@ pub enum ApiRequest {
         generation: u64,
         force: bool,
     },
+    HomeMood {
+        mood: String,
+        generation: u64,
+    },
     Downloads,
     NewReleases {
         generation: u64,
@@ -342,6 +346,11 @@ pub enum ApiResponse {
         personalized: bool,
         result: ApiResult<Vec<Playlist>>,
         top_mixes: ApiResult<Vec<Playlist>>,
+    },
+    HomeMood {
+        generation: u64,
+        tracks: ApiResult<Vec<Track>>,
+        playlists: ApiResult<Vec<Playlist>>,
     },
     Downloads(ApiResult<crate::model::DownloadsLibrary>),
     NewReleases {
@@ -3683,13 +3692,28 @@ impl Worker {
                                 .clone()
                         })
                         .filter(|s| !s.is_empty());
-                    let sections: Vec<crate::youtube::ExploreSection> = match cached_sections {
-                        Some(s) => s
-                            .into_iter()
-                            .map(|(title, tracks)| crate::youtube::ExploreSection { title, tracks })
-                            .collect(),
-                        None => explore::build_explore(&db, &innertube)
+                    let (sections, ytm_playlists): (
+                        Vec<crate::youtube::ExploreSection>,
+                        Vec<YtmPlaylist>,
+                    ) = match cached_sections {
+                        Some(s) => {
+                            let sections = s
+                                .into_iter()
+                                .map(|(title, tracks)| crate::youtube::ExploreSection {
+                                    title,
+                                    tracks,
+                                })
+                                .collect();
+                            let playlists = innertube
+                                .browse_home()
+                                .await
+                                .map(|home| home.playlists)
+                                .unwrap_or_default();
+                            (sections, playlists)
+                        }
+                        None => explore::build_explore_bundle(&db, &innertube)
                             .await
+                            .map(|bundle| (bundle.sections, bundle.playlists))
                             .unwrap_or_default(),
                     };
                     let playlists = {
@@ -3699,11 +3723,37 @@ impl Worker {
                             explore_sections.lock().unwrap_or_else(|p| p.into_inner());
                         build_explore_playlists(&sections, &mut cache, &mut titles, &mut sec_cache)
                     };
+                    let top_mixes: Vec<Playlist> = ytm_playlists
+                        .iter()
+                        .map(YtmPlaylist::to_spotify_playlist)
+                        .collect();
                     ApiResponse::MadeForYou {
                         generation,
                         personalized: true,
                         result: Ok(playlists),
-                        top_mixes: Ok(Vec::new()),
+                        top_mixes: Ok(top_mixes),
+                    }
+                }
+
+                ApiRequest::HomeMood { mood, generation } => {
+                    let query = format!("{mood} music");
+                    let (songs_res, playlists_res) = tokio::join!(
+                        innertube.search_songs(&query, 24),
+                        innertube.search_playlists(&query),
+                    );
+                    let tracks = songs_res
+                        .map(|yt_tracks| {
+                            let _ = db.upsert_tracks(&yt_tracks);
+                            yt_tracks.iter().map(to_spotify_track).collect()
+                        })
+                        .map_err(|e| ApiError::Network(e.to_string()));
+                    let playlists = playlists_res
+                        .map(|pls| pls.iter().map(YtmPlaylist::to_spotify_playlist).collect())
+                        .map_err(|e| ApiError::Network(e.to_string()));
+                    ApiResponse::HomeMood {
+                        generation,
+                        tracks,
+                        playlists,
                     }
                 }
 

@@ -21,6 +21,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let labels: Vec<_> = SearchFilter::ALL
         .iter()
+        .filter(|f| !matches!(f, SearchFilter::Podcasts | SearchFilter::Episodes))
         .map(|f| (*f, f.label(app.locale)))
         .collect();
     let options: Vec<(SearchFilter, &str)> = labels
@@ -96,33 +97,212 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     }
-    if app.settings.search_history.is_empty() {
-        widgets::empty_state(
-            ui,
-            &palette,
-            Icon::Search,
-            &gettext(app.locale, "Search Spotify"),
-            &gettext(
-                app.locale,
-                "Find songs, artists, albums, playlists, and podcasts.",
-            ),
-        );
-        return;
-    }
-    theme::section_title(ui, &palette, &gettext(app.locale, "Recent searches"));
-    ui.add_space(6.0);
-    let history = app.settings.search_history.clone();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for query in &history {
-            let (response, forget) = theme::soft_button_dismiss(ui, &palette, Icon::Clock, query);
-            if forget {
-                app.actions.push(Action::ForgetSearch(query.clone()));
-            } else if response.clicked() {
-                app.actions.push(Action::Search(query.clone()));
+    if !app.settings.search_history.is_empty() {
+        theme::section_title(ui, &palette, &gettext(app.locale, "Recent searches"));
+        ui.add_space(6.0);
+        let history = app.settings.search_history.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for query in &history {
+                let (response, forget) =
+                    theme::soft_button_dismiss(ui, &palette, Icon::Clock, query);
+                if forget {
+                    app.actions.push(Action::ForgetSearch(query.clone()));
+                } else if response.clicked() {
+                    app.actions.push(Action::Search(query.clone()));
+                }
             }
-        }
-    });
+        });
+        ui.add_space(18.0);
+    }
+
+    theme::section_title(ui, &palette, &gettext(app.locale, "Moods & moments"));
+    ui.add_space(8.0);
+    category_grid(app, ui, &SEARCH_MOODS);
+    ui.add_space(20.0);
+
+    theme::section_title(ui, &palette, &gettext(app.locale, "Genres"));
+    ui.add_space(8.0);
+    category_grid(app, ui, &SEARCH_GENRES);
+}
+
+struct CategoryTile {
+    title: &'static str,
+    query: &'static str,
+    color: egui::Color32,
+}
+
+const SEARCH_MOODS: [CategoryTile; 12] = [
+    CategoryTile {
+        title: "Chill",
+        query: "Chill music",
+        color: egui::Color32::from_rgb(214, 72, 62),
+    },
+    CategoryTile {
+        title: "Commute",
+        query: "Commute music",
+        color: egui::Color32::from_rgb(218, 66, 114),
+    },
+    CategoryTile {
+        title: "Energize",
+        query: "Energize music",
+        color: egui::Color32::from_rgb(138, 68, 212),
+    },
+    CategoryTile {
+        title: "Feel good",
+        query: "Feel good music",
+        color: egui::Color32::from_rgb(186, 68, 178),
+    },
+    CategoryTile {
+        title: "Focus",
+        query: "Focus instrumental music",
+        color: egui::Color32::from_rgb(92, 92, 224),
+    },
+    CategoryTile {
+        title: "Gaming",
+        query: "Gaming music",
+        color: egui::Color32::from_rgb(66, 168, 74),
+    },
+    CategoryTile {
+        title: "Party",
+        query: "Party hits music",
+        color: egui::Color32::from_rgb(204, 108, 62),
+    },
+    CategoryTile {
+        title: "Romance",
+        query: "Romantic music",
+        color: egui::Color32::from_rgb(206, 62, 104),
+    },
+    CategoryTile {
+        title: "Sad",
+        query: "Sad songs",
+        color: egui::Color32::from_rgb(76, 128, 184),
+    },
+    CategoryTile {
+        title: "Sleep",
+        query: "Sleep ambient music",
+        color: egui::Color32::from_rgb(76, 86, 152),
+    },
+    CategoryTile {
+        title: "Workout",
+        query: "Workout music",
+        color: egui::Color32::from_rgb(48, 168, 162),
+    },
+    CategoryTile {
+        title: "Late night",
+        query: "Late night vibes",
+        color: egui::Color32::from_rgb(112, 74, 164),
+    },
+];
+
+const SEARCH_GENRES: [CategoryTile; 12] = [
+    CategoryTile {
+        title: "Pop",
+        query: "Pop hits",
+        color: egui::Color32::from_rgb(216, 88, 64),
+    },
+    CategoryTile {
+        title: "Hip-Hop",
+        query: "Hip Hop music",
+        color: egui::Color32::from_rgb(168, 64, 214),
+    },
+    CategoryTile {
+        title: "Rock",
+        query: "Rock music",
+        color: egui::Color32::from_rgb(198, 56, 78),
+    },
+    CategoryTile {
+        title: "R&B & Soul",
+        query: "R&B Soul music",
+        color: egui::Color32::from_rgb(118, 86, 206),
+    },
+    CategoryTile {
+        title: "Indie",
+        query: "Indie music",
+        color: egui::Color32::from_rgb(66, 156, 118),
+    },
+    CategoryTile {
+        title: "Electronic",
+        query: "Electronic dance music",
+        color: egui::Color32::from_rgb(44, 154, 198),
+    },
+    CategoryTile {
+        title: "Lo-Fi",
+        query: "Lo-Fi beats",
+        color: egui::Color32::from_rgb(98, 114, 182),
+    },
+    CategoryTile {
+        title: "Bollywood",
+        query: "Bollywood hits",
+        color: egui::Color32::from_rgb(216, 134, 48),
+    },
+    CategoryTile {
+        title: "Punjabi",
+        query: "Punjabi hits",
+        color: egui::Color32::from_rgb(194, 72, 138),
+    },
+    CategoryTile {
+        title: "K-Pop",
+        query: "K-Pop hits",
+        color: egui::Color32::from_rgb(154, 78, 212),
+    },
+    CategoryTile {
+        title: "Classical",
+        query: "Classical music",
+        color: egui::Color32::from_rgb(122, 102, 82),
+    },
+    CategoryTile {
+        title: "Jazz",
+        query: "Jazz music",
+        color: egui::Color32::from_rgb(64, 122, 148),
+    },
+];
+
+fn category_grid(app: &mut App, ui: &mut egui::Ui, tiles: &[CategoryTile]) {
+    let avail = ui.available_width().max(240.0);
+    let cols = if avail >= 920.0 {
+        4
+    } else if avail >= 620.0 {
+        3
+    } else {
+        2
+    };
+    let gap = 12.0;
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let card_h = 84.0;
+
+    for row in tiles.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for tile in row {
+                let (rect, response) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                let fill = if response.hovered() {
+                    tile.color.linear_multiply(1.12)
+                } else {
+                    tile.color
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+                let label_pos = pos2(rect.left() + 14.0, rect.top() + 14.0);
+                ui.painter().text(
+                    label_pos,
+                    egui::Align2::LEFT_TOP,
+                    tile.title,
+                    theme::bold(15.0),
+                    egui::Color32::WHITE,
+                );
+                let badge = pos2(rect.right() - 22.0, rect.top() + 20.0);
+                ui.painter().circle_filled(
+                    badge,
+                    10.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                );
+                if response.clicked() {
+                    app.actions.push(Action::Search(tile.query.to_string()));
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
 }
 
 fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {

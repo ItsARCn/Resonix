@@ -739,6 +739,11 @@ pub struct HomeData {
     /// Spotify answered for the podcasts, or there are none to ask about,
     /// so a late cache does not bring back what it showed before.
     pub podcasts_answered: bool,
+    /// Active Home mood filter (`None` means `All`).
+    pub mood: Option<String>,
+    pub mood_tracks: Loadable<Vec<Track>>,
+    pub mood_playlists: Loadable<Vec<Playlist>>,
+    pub mood_generation: u64,
 }
 
 /// What the top bar's spinner says the app is waiting for.
@@ -1394,6 +1399,7 @@ pub enum Action {
     ForgetSearch(String),
     SetSearchFilter(SearchFilter),
     SetTopPeriod(TopPeriod),
+    SetHomeMood(Option<String>),
     FocusSearch,
     LoadMore(Page),
     LoadWindow {
