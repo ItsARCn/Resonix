@@ -33,7 +33,7 @@ use std::sync::Mutex;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where the release files are.
-const DOWNLOADS: &str = "https://github.com/ItsARCn/Resonix/releases/download";
+const DOWNLOADS: &str = "https://github.com/itsARCn/Resonix/releases/download";
 
 type UpdaterCache = Mutex<Option<(crate::settings::ProxyConfig, Updater)>>;
 static UPDATER: UpdaterCache = Mutex::new(None);
@@ -52,7 +52,7 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     // next one.
     appimage: true,
     ..UpdateConfig::new(
-        "ItsARCn/Resonix",
+        "itsARCn/Resonix",
         "Resonix",
         "resonix",
         env!("CARGO_PKG_VERSION"),
@@ -567,7 +567,7 @@ mod tests {
                     saved
                 ),
                 Some(Route::Rpm {
-                    command: "sudo dnf install https://github.com/ItsARCn/Resonix/releases/download/v0.18.0/resonix-0.18.0-1.aarch64.rpm".into()
+                    command: "sudo dnf install https://github.com/itsARCn/Resonix/releases/download/v0.18.0/resonix-0.18.0-1.aarch64.rpm".into()
                 }),
                 "{vendor:?}"
             );
@@ -591,7 +591,7 @@ mod tests {
             deb,
             Route::Deb {
                 download:
-                    "https://github.com/ItsARCn/Resonix/releases/download/v0.18.0/resonix_0.18.0_arm64.deb"
+                    "https://github.com/itsARCn/Resonix/releases/download/v0.18.0/resonix_0.18.0_arm64.deb"
                         .into(),
                 command: "sudo apt install ~/Downloads/resonix_0.18.0_arm64.deb".into(),
             }
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!(
             flatpak.download(),
             Some(
-                "https://github.com/ItsARCn/Resonix/releases/download/v0.18.0/resonix-v0.18.0-x86_64.flatpak"
+                "https://github.com/itsARCn/Resonix/releases/download/v0.18.0/resonix-v0.18.0-x86_64.flatpak"
             )
         );
         assert_eq!(
