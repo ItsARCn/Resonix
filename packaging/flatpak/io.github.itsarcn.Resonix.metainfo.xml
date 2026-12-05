@@ -50,6 +50,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.20.1" date="2026-12-05">
+      <url>https://github.com/ItsARCn/Resonix/releases/tag/v0.20.1</url>
+    </release>
     <release version="0.20.0" date="2026-12-05">
       <url>https://github.com/ItsARCn/Resonix/releases/tag/v0.20.0</url>
     </release>
