@@ -1,4 +1,4 @@
-//! Home / Explore personalized discovery sections ported from Sunder.
+//! Home / Explore personalized discovery sections for Resonix.
 
 use std::collections::{HashMap, HashSet};
 

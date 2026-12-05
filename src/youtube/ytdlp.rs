@@ -1,7 +1,7 @@
 //! Binary resolution for yt-dlp and ffmpeg, plus simple status/update hooks.
 //!
 //! Resolution order:
-//!   1. `RESONIX_YTDLP_PATH` / `RESONIX_FFMPEG_PATH` (or `SUNDER_*_PATH`) env override
+//!   1. `RESONIX_YTDLP_PATH` / `RESONIX_FFMPEG_PATH` env override
 //!   2. `<state_dir>/bin/{yt-dlp,ffmpeg}[.exe]`: Resonix-managed copy
 //!   3. `"yt-dlp"` / `"ffmpeg"`: system PATH lookup
 
@@ -85,11 +85,11 @@ fn first_env(keys: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn env_override() -> Option<String> {
-    first_env(&["RESONIX_YTDLP_PATH", "SUNDER_YTDLP_PATH"])
+    first_env(&["RESONIX_YTDLP_PATH"])
 }
 
 pub(crate) fn ffmpeg_env_override() -> Option<String> {
-    first_env(&["RESONIX_FFMPEG_PATH", "SUNDER_FFMPEG_PATH"])
+    first_env(&["RESONIX_FFMPEG_PATH"])
 }
 
 /// Resolve which yt-dlp binary to spawn, in documented order.
@@ -279,9 +279,7 @@ mod tests {
         std::fs::create_dir_all(managed_yt.parent().unwrap()).unwrap();
 
         let _g1 = EnvGuard::set("RESONIX_YTDLP_PATH", None);
-        let _g2 = EnvGuard::set("SUNDER_YTDLP_PATH", None);
-        let _g3 = EnvGuard::set("RESONIX_FFMPEG_PATH", None);
-        let _g4 = EnvGuard::set("SUNDER_FFMPEG_PATH", None);
+        let _g2 = EnvGuard::set("RESONIX_FFMPEG_PATH", None);
 
         assert_eq!(resolve_bin(Some(&managed_yt)), "yt-dlp");
         assert_eq!(resolve_ffmpeg_bin(Some(&managed_ff)), "ffmpeg");

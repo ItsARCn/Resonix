@@ -1,7 +1,7 @@
 # Contributing to Resonix
 
 Resonix is a native desktop YouTube Music client written in Rust with `egui` and
-`fastframe`, combining Spotifast's native desktop interface with Sunder's YouTube
+`fastframe`, pairing Spotifast's native desktop interface with a YouTube
 audio and library backend. Changes should improve the native app without adding
 a browser engine, telemetry, or a hosted backend.
 
@@ -20,8 +20,7 @@ before writing code.
 - **No regressions:** Run `cargo fmt --all -- --check`, `cargo check --all-targets`,
   and the relevant unit/integration tests before submitting changes.
 - **Upstream credits:** Resonix builds on [Spotifast](https://github.com/crmne/spotifast)
-  (MIT) and [Sunder](https://github.com/FrogSnot/Sunder) (AGPL-3.0). Keep
-  upstream attributions and license notices intact.
+  (MIT). Keep upstream attributions and license notices intact.
 
 ## Development quick start
 

@@ -63,7 +63,7 @@ jekyll_vitepress:
     title: Resonix
     description: >-
       Documentation for Resonix, a native YouTube Music client for Linux, macOS,
-      and Windows built on Spotifast's egui UI and Sunder's YouTube backend.
+      and Windows built on Spotifast's egui UI with native InnerTube streaming.
     full: true
     details: >-
       Covers building from source, playback, Discord Rich Presence, settings,
@@ -81,7 +81,7 @@ jekyll_vitepress:
     enabled: true
     show_on_docs: false
     message: >-
-      Built on <a href="https://github.com/crmne/spotifast" target="_blank" rel="noreferrer">Spotifast</a> and <a href="https://github.com/FrogSnot/Sunder" target="_blank" rel="noreferrer">Sunder</a>.
+      Built on <a href="https://github.com/crmne/spotifast" target="_blank" rel="noreferrer">Spotifast</a>.
     copyright: >-
       <span class="footer-built-with">Resonix is an independent open-source project, not affiliated with YouTube, Google, or Spotify AB.</span>
   doc_footer:

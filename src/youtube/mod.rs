@@ -1,4 +1,4 @@
-//! YouTube/Rust backend ported from Sunder for Resonix.
+//! Native YouTube & YouTube Music backend for Resonix.
 
 pub mod cookies;
 pub mod db;

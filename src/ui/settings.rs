@@ -2258,7 +2258,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let about = gettext(locale, "About");
     let built_with = gettext(
         locale,
-        "Built with Rust, egui, yt-dlp, and rodio. Powered by Sunder's YouTube backend.",
+        "Built with Rust, egui, and fastframe. Native YouTube Music streaming, synced lyrics, and offline downloads.",
     );
     let check_for_updates = gettext(locale, "Check for updates");
     let checking = gettext(locale, "Checking…");

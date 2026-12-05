@@ -1,4 +1,4 @@
-//! Discord Rich Presence client over local IPC (adapted from Sunder).
+//! Discord Rich Presence client over local IPC.
 //!
 //! Connects to Discord / Vesktop over Unix sockets (Linux & macOS) or named
 //! pipes (Windows) without blocking the UI thread, advertising `Listening`
@@ -133,7 +133,7 @@ fn run_loop(rx: mpsc::Receiver<PresenceCommand>, app_id: &str) {
         };
 
         let ok = match &current {
-            Some(track) => {
+            Some(track) if track.playing => {
                 let now_sec = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -152,7 +152,7 @@ fn run_loop(rx: mpsc::Receiver<PresenceCommand>, app_id: &str) {
                     Err(e) => Err(e),
                 }
             }
-            None => {
+            Some(_) | None => {
                 nonce += 1;
                 send_clear(s, nonce)
             }
@@ -350,16 +350,7 @@ fn build_activity_json(
         } else {
             FALLBACK_ICON_URL
         };
-    let large_text = if track.album.trim().is_empty() {
-        "Resonix".to_string()
-    } else {
-        clamp_field(&track.album)
-    };
-    let assets = format!(
-        r#","assets":{{"large_image":"{}","large_text":"{}"}}"#,
-        esc(image_url),
-        esc(&large_text)
-    );
+    let assets = format!(r#","assets":{{"large_image":"{}"}}"#, esc(image_url));
 
     let buttons = if include_buttons
         && let Some(url) = track
@@ -419,6 +410,7 @@ mod tests {
             activity["assets"]["large_image"],
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
         );
+        assert!(activity["assets"]["large_text"].is_null());
         assert_eq!(
             activity["buttons"][0]["url"],
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -448,7 +440,7 @@ mod tests {
         assert_eq!(activity["state"], "Paused");
         assert!(activity["timestamps"].is_null());
         assert_eq!(activity["assets"]["large_image"], FALLBACK_ICON_URL);
-        assert_eq!(activity["assets"]["large_text"], "Resonix");
+        assert!(activity["assets"]["large_text"].is_null());
         assert!(activity["buttons"].is_null());
     }
 }

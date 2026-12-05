@@ -1,7 +1,7 @@
 //! Bridge between the UI thread and asynchronous work (YouTube / SQLite / Rodio).
 //!
 //! egui runs on the main thread and must never block. A dedicated tokio
-//! runtime hosts Sunder's YouTube extractor, SQLite library cache, the
+//! runtime hosts the YouTube extractor, SQLite library cache, the
 //! [`Engine`] audio player, and artwork fetches; the two sides talk through
 //! channels.
 

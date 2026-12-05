@@ -8,7 +8,7 @@ permalink: /
 hero:
   name: Resonix
   text: YouTube Music, native and fast
-  tagline: A lightweight native music player in Rust for Linux, macOS, and Windows. Powered by Spotifast's egui UI and Sunder's YouTube backend.
+  tagline: A lightweight native music player in Rust for Linux, macOS, and Windows. Powered by Spotifast's egui UI and native InnerTube streaming.
   actions:
     - theme: brand
       text: Releases
@@ -53,17 +53,14 @@ features:
     details: Keyboard shortcuts, CLI remote control, media keys, and background system tray playback.
   - icon: 🤝
     title: Credits
-    details: Built by combining Carmine Paolino's Spotifast UI with FrogSnot's Sunder YouTube backend.
+    details: Built on Carmine Paolino's Spotifast UI with native YouTube Music streaming and offline downloads.
     link: https://github.com/ItsARCn/Resonix
     link_text: View on GitHub
 ---
 
-## Built on two great open-source projects
+## Built on open-source Rust
 
-Resonix brings together:
-
-* **[Spotifast](https://github.com/crmne/spotifast)** by **Carmine Paolino** (MIT) for the native `egui` + `fastframe` UI, skin engine, MilkDrop host, 10-band EQ, lyrics, themes, and desktop integration.
-* **[Sunder](https://github.com/FrogSnot/Sunder)** (AGPL-3.0) for dual-source YouTube / YouTube Music search, `yt-dlp` extraction, local playback, and SQLite track storage.
+Resonix brings together **[Spotifast](https://github.com/crmne/spotifast)** by **Carmine Paolino** (MIT) for the native `egui` + `fastframe` UI, skin engine, MilkDrop host, 10-band EQ, lyrics, themes, and desktop integration, alongside pure-Rust InnerTube streaming, local playback, and SQLite track storage.
 
 ## Skins of its own, and the classics
 

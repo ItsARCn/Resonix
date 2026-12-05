@@ -44,7 +44,7 @@ Resonix combines a pure native desktop interface built with [egui](https://www.e
 
 ## What Resonix adds
 
-Resonix merges **Sunder**'s YouTube audio/library backend cleanly into **Spotifast**'s native `egui` desktop shell, and adds:
+Resonix builds a pure-Rust YouTube Music audio and library backend into **Spotifast**'s native `egui` desktop shell, and adds:
 
 * **Direct YouTube & YouTube Music backend integration** — replaced Spotify OAuth/Connect/Soloist flows with pure-Rust InnerTube progressive `.m4a` streaming, background next-track prefetching, offline `.m4a` downloads, and local SQLite persistence inside the native UI (keeping `yt-dlp` only as a lazy fallback).
 * **Discord Rich Presence (`src/discord.rs`)** — native Unix socket / Windows named-pipe IPC client with Resonix's Discord application ID, album artwork, live timestamps, `Listen on YouTube` / `Get Resonix` buttons, and a Playback setting toggle.
@@ -115,10 +115,7 @@ Read [the MilkDrop guide](docs/_guide/milkdrop.md) for controls, preset location
 
 ## Credits and acknowledgements
 
-Resonix is built on top of two open-source Rust music projects, and would not exist without the work of both upstream authors and communities:
-
-* **[Spotifast](https://github.com/crmne/spotifast)** by **[Carmine Paolino](https://paolino.me)** (MIT License) — the original `egui` + `fastframe` native desktop interface, custom titlebar, Winamp/WMP skin parser & scripting runtime, MilkDrop `libprojectM` host, 10-band equalizer, theme/Omarchy integration, lyrics UI, localization pipeline, and cross-platform tray/MPRIS/Now Playing architecture.
-* **[Sunder](https://github.com/FrogSnot/Sunder)** (AGPL-3.0 License) — the YouTube & YouTube Music search/explore engine, `yt-dlp` stream extraction & download pipeline, local audio decoding/playback, SQLite persistence layer, and inspiration for the Discord Rich Presence integration.
+Resonix builds on **[Spotifast](https://github.com/crmne/spotifast)** by **[Carmine Paolino](https://paolino.me)** (MIT License) for the `egui` + `fastframe` native desktop interface, custom titlebar, Winamp/WMP skin parser & scripting runtime, MilkDrop `libprojectM` host, 10-band equalizer, theme/Omarchy integration, lyrics UI, localization pipeline, and cross-platform tray/MPRIS/Now Playing architecture, paired with Resonix's pure-Rust InnerTube streaming, `.m4a` download pipeline, SQLite library storage, and local Discord Rich Presence IPC client.
 
 Resonix also uses [egui](https://www.egui.rs), [fastframe](https://fastframe.dev), [symphonia](https://github.com/pdeljanov/Symphonia), [rodio](https://github.com/RustAudio/rodio), [libprojectM](https://github.com/projectM-visualizer/projectm), [LRCLIB](https://lrclib.net), the [Inter](https://rsms.me/inter/) typeface (OFL), and [Lucide](https://lucide.dev) icons (ISC).
 

@@ -32,4 +32,4 @@ cargo run --no-default-features
 - **Custom title bar** is enabled by default on Linux and Windows. You can switch between the custom bar and your desktop's native frame in **Settings → Appearance**.
 - **Keyboard shortcuts:** `Space` plays/pauses, `Ctrl+F` or `/` searches, `Q` toggles the queue panel, `Ctrl+M` switches to the Winamp / WMP mini player, and `Ctrl+/` opens the shortcuts sheet.
 - **Discord Rich Presence:** Enabled by default under **Settings → Playback on this computer**, showing your active track, artwork, progress timer, **Listen on YouTube**, and **Get Resonix** links over local Discord / Vesktop IPC.
-- **Upstream credits:** Built on [Spotifast](https://github.com/crmne/spotifast) (`egui` + `fastframe` UI) and [Sunder](https://github.com/FrogSnot/Sunder) (YouTube backend).
+- **Upstream credits:** Built on [Spotifast](https://github.com/crmne/spotifast) (`egui` + `fastframe` UI).
