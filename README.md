@@ -29,8 +29,8 @@ Resonix combines a pure native desktop interface built with [egui](https://www.e
 
 | Feature | What you can do |
 |---|---|
-| **YouTube & YouTube Music playback** | Search songs, albums, artists, and playlists across YouTube Music and YouTube, stream locally via `yt-dlp` and `ffmpeg` / `symphonia` / `rodio`, and play without external browser tabs. |
-| **Offline downloads & library** | Save tracks and collections locally in SQLite, organize Liked Songs and playlists, edit playlist details, and pin favourites in the sidebar. |
+| **YouTube & YouTube Music playback** | Search songs, albums, artists, and playlists across YouTube Music and YouTube, stream natively in pure Rust (`.m4a` via InnerTube + `symphonia` / `rodio`, starting after ~256 KB), and play without external browser tabs or `ffmpeg`. |
+| **Offline downloads & library** | Save tracks and collections locally as native `.m4a` files in SQLite (stored in a persistent `downloads` folder separate from the auto-purged audio cache), organize Liked Songs and playlists, edit playlist details, and pin favourites in the sidebar. |
 | **Local files** | Play local audio files from a folder chosen in Settings alongside streamed tracks. |
 | **Queue & Radio** | Queue tracks, use **Play next**, reorder or remove items, and start instant song/artist radio mixes. |
 | **Lyrics** | Synced and plain lyrics via [LRCLIB](https://lrclib.net) with caching and fullscreen view. |
@@ -46,7 +46,7 @@ Resonix combines a pure native desktop interface built with [egui](https://www.e
 
 Resonix merges **Sunder**'s YouTube audio/library backend cleanly into **Spotifast**'s native `egui` desktop shell, and adds:
 
-* **Direct YouTube & YouTube Music backend integration** — replaced Spotify OAuth/Connect/Soloist flows with local SQLite + `yt-dlp` / `ffmpeg` streaming and downloads inside the native UI.
+* **Direct YouTube & YouTube Music backend integration** — replaced Spotify OAuth/Connect/Soloist flows with pure-Rust InnerTube progressive `.m4a` streaming, background next-track prefetching, offline `.m4a` downloads, and local SQLite persistence inside the native UI (keeping `yt-dlp` only as a lazy fallback).
 * **Discord Rich Presence (`src/discord.rs`)** — native Unix socket / Windows named-pipe IPC client with Resonix's Discord application ID, album artwork, live timestamps, `Listen on YouTube` / `Get Resonix` buttons, and a Playback setting toggle.
 * **Resonix branding & desktop polish** — red + white Resonix app/tray/packaging icons, renamed crate/binary/data paths (`resonix`), **Custom title bar** enabled by default, Home section widget-ID isolation fixes, and Fedora `libprojectM` CMake `lib` build support (`.cargo/config.toml` + `packaging/rpm/libdir.cmake`).
 
@@ -56,7 +56,8 @@ Resonix merges **Sunder**'s YouTube audio/library backend cleanly into **Spotifa
 
 ### Runtime requirements
 
-* [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org) available on `PATH` for YouTube search/stream extraction and downloads.
+* No external binaries required for standard playback or downloads — InnerTube stream resolution and `.m4a` decoding run natively in Rust.
+* [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) is optional and used only lazily as a fallback for restricted tracks or subtitle fetching (auto-managed on demand or resolved from `PATH`).
 
 ### Build & run
 
@@ -104,7 +105,7 @@ Read [the MilkDrop guide](docs/_guide/milkdrop.md) for controls, preset location
 
 ## Documentation
 
-* [Getting started](docs/_guide/getting-started.md) — install, runtime dependencies (`yt-dlp`, `ffmpeg`), and playback basics
+* [Getting started](docs/_guide/getting-started.md) — install, optional fallback tools, and playback basics
 * [Everyday use](docs/_guide/using-spotifast.md) — keyboard shortcuts, CLI commands, and updates
 * [Settings and files](docs/_reference/settings-and-files.md) — configuration keys, storage folders, and logs
 * [How it connects](docs/_reference/how-it-connects.md) — YouTube extraction, LRCLIB lyrics, Discord IPC, and update endpoints

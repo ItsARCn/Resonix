@@ -2148,6 +2148,8 @@ impl Worker {
                     let result = match Http::from_proxy(&config) {
                         Ok(http) => {
                             self.http = http;
+                            self.engine_config.proxy = config.clone();
+                            crate::updates::forget_updater();
                             Ok(true)
                         }
                         Err(e) => Err(e),
@@ -2274,11 +2276,15 @@ impl Worker {
                         result: Ok(true),
                     });
                 }
-                Command::CheckForUpdates { manual, .. } => {
-                    self.emit(Event::UpdateChecked {
+                Command::CheckForUpdates { manual, source } => {
+                    spawn_check_for_updates(
+                        self.engine_config.proxy.clone(),
+                        source,
+                        Arc::clone(&self.activity),
+                        self.events.clone(),
+                        self.waker.clone(),
                         manual,
-                        result: Ok(None),
-                    });
+                    );
                 }
                 Command::SyncTools { manual } => {
                     let state_dir = self.dirs.state.clone();
@@ -2314,15 +2320,27 @@ impl Worker {
                         waker.wake();
                     });
                 }
-                Command::DownloadUpdate { .. } => {
-                    self.emit(Event::UpdateDownloaded(Err(
-                        "Self-updates are disabled for Resonix builds".into(),
-                    )));
+                Command::DownloadUpdate { release, source } => {
+                    spawn_download_update(
+                        self.engine_config.proxy.clone(),
+                        release,
+                        source,
+                        Arc::clone(&self.activity),
+                        self.events.clone(),
+                        self.waker.clone(),
+                    );
                 }
-                Command::InstallUpdate { .. } => {
-                    self.emit(Event::UpdateInstalling(Err(
-                        "Self-updates are disabled for Resonix builds".into(),
-                    )));
+                Command::InstallUpdate {
+                    prepared,
+                    arguments,
+                } => {
+                    spawn_install_update(
+                        self.engine_config.proxy.clone(),
+                        *prepared,
+                        arguments,
+                        self.events.clone(),
+                        self.waker.clone(),
+                    );
                 }
                 Command::LoadPlaylistCache { id, generation } => {
                     self.emit(Event::PlaylistCache {
@@ -4218,5 +4236,211 @@ impl Worker {
             let _ = events.send(Event::Api(Box::new(response)));
             waker.wake();
         });
+    }
+}
+
+fn spawn_check_for_updates(
+    proxy: ProxyConfig,
+    source: crate::updates::Source,
+    activity: Arc<NetActivity>,
+    events: std::sync::mpsc::Sender<Event>,
+    waker: Waker,
+    manual: bool,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _busy = BusyGuard::new(activity);
+        let updater = match crate::updates::updater(&proxy) {
+            Ok(u) => u.with_source(source),
+            Err(err) => {
+                let _ = events.send(Event::UpdateChecked {
+                    manual,
+                    result: Err(format!("{err:#}")),
+                });
+                waker.wake();
+                return;
+            }
+        };
+        match updater.check() {
+            Ok(Some(release)) => match crate::updates::support(&updater, &release) {
+                Ok(support) => {
+                    let _ = events.send(Event::UpdateChecked {
+                        manual,
+                        result: Ok(Some(release)),
+                    });
+                    let _ = events.send(Event::UpdateSupport(support));
+                }
+                Err(err) => {
+                    let _ = events.send(Event::UpdateChecked {
+                        manual,
+                        result: Err(format!("{err:#}")),
+                    });
+                }
+            },
+            Ok(None) => {
+                let _ = events.send(Event::UpdateChecked {
+                    manual,
+                    result: Ok(None),
+                });
+            }
+            Err(err) => {
+                let _ = events.send(Event::UpdateChecked {
+                    manual,
+                    result: Err(format!("{err:#}")),
+                });
+            }
+        }
+        waker.wake();
+    });
+}
+
+fn spawn_download_update(
+    proxy: ProxyConfig,
+    release: crate::updates::Release,
+    source: crate::updates::Source,
+    activity: Arc<NetActivity>,
+    events: std::sync::mpsc::Sender<Event>,
+    waker: Waker,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _busy = BusyGuard::new(activity);
+        let updater = match crate::updates::updater(&proxy) {
+            Ok(u) => u.with_source(source),
+            Err(err) => {
+                let _ = events.send(Event::UpdateDownloaded(Err(format!("{err:#}"))));
+                waker.wake();
+                return;
+            }
+        };
+        let mut last_reported = 0u64;
+        let result = updater
+            .download(&release, |received, total| {
+                if received == 0
+                    || received == total
+                    || received.saturating_sub(last_reported) >= 64 * 1024
+                {
+                    last_reported = received;
+                    let _ = events.send(Event::UpdateProgress { received, total });
+                    waker.wake();
+                }
+            })
+            .map(Box::new)
+            .map_err(|err| format!("{err:#}"));
+        let _ = events.send(Event::UpdateDownloaded(result));
+        waker.wake();
+    });
+}
+
+fn spawn_install_update(
+    proxy: ProxyConfig,
+    prepared: crate::updates::Prepared,
+    arguments: Vec<String>,
+    events: std::sync::mpsc::Sender<Event>,
+    waker: Waker,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = match crate::updates::updater(&proxy) {
+            Ok(updater) => updater
+                .handoff(prepared, arguments)
+                .map_err(|err| format!("{err:#}")),
+            Err(err) => Err(format!("{err:#}")),
+        };
+        let _ = events.send(Event::UpdateInstalling(result));
+        waker.wake();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn check_for_updates_queries_release_feed_without_stubbing() {
+        // Point at an unreachable loopback feed; verifying the real updater runs
+        // (and returns a connection error rather than stubbed Ok(None)).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Spawn a one-shot HTTP 200 JSON server with no newer release.
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"tag_name":"v0.0.1","html_url":"https://github.com/ItsARCn/Resonix/releases/tag/v0.0.1","draft":false,"prerelease":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let source = crate::updates::Source::local(&format!("http://{addr}")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let activity = Arc::new(NetActivity::default());
+        let waker = Waker::default();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            spawn_check_for_updates(ProxyConfig::Off, source, activity, tx, waker, true);
+            tokio::task::yield_now().await;
+        });
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("update checked event");
+        let _ = srv.join();
+        match ev {
+            Event::UpdateChecked { manual, result } => {
+                assert!(manual);
+                assert_eq!(result, Ok(None));
+            }
+            _ => panic!("unexpected event from check_for_updates"),
+        }
+    }
+
+    #[test]
+    fn check_for_updates_surfaces_http_errors_instead_of_stubbing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let source = crate::updates::Source::local(&format!("http://{addr}")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let activity = Arc::new(NetActivity::default());
+        let waker = Waker::default();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            spawn_check_for_updates(ProxyConfig::Off, source, activity, tx, waker, true);
+            tokio::task::yield_now().await;
+        });
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("update checked error event");
+        let _ = srv.join();
+        match ev {
+            Event::UpdateChecked { manual, result } => {
+                assert!(manual);
+                assert!(result.is_err(), "expected real feed error, got Ok");
+            }
+            _ => panic!("unexpected event from failed check_for_updates"),
+        }
     }
 }
